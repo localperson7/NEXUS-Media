@@ -8,6 +8,7 @@ import {
   Sun,
 } from 'lucide-react';
 import type { NavTab, ThemeMode } from '../types';
+import { isCapacitorNative } from '../utils/platform';
 
 interface MobileNavProps {
   activeTab: NavTab;
@@ -29,9 +30,10 @@ export function MobileNav({
   onOpenSafariGuide,
 }: MobileNavProps) {
   const isStandalone =
-    typeof window !== 'undefined' &&
-    (window.matchMedia('(display-mode: standalone)').matches ||
-      Boolean((navigator as Navigator & { standalone?: boolean }).standalone));
+    isCapacitorNative() ||
+    (typeof window !== 'undefined' &&
+      (window.matchMedia('(display-mode: standalone)').matches ||
+        Boolean((navigator as Navigator & { standalone?: boolean }).standalone)));
 
   return (
     <>

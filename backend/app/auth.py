@@ -5,6 +5,11 @@ from typing import Optional
 from fastapi import HTTPException, Request, Response
 
 from app.config import settings
+from app.rate_limit import (
+    enforce_auth_lockout_before_verify,
+    enforce_unauthenticated_rate_limit,
+    record_failed_auth_attempt,
+)
 
 SESSION_COOKIE_NAME = "nexus_media_session"
 _SESSION_CONTEXT = b"nexus-media-private-session-v1"
@@ -30,6 +35,14 @@ def verify_access_token(candidate: Optional[str]) -> bool:
     return hmac.compare_digest(candidate.strip(), settings.access_token.strip())
 
 
+def request_has_credentials(request: Request) -> bool:
+    """Return True if the request carries either a session cookie or X-Nexus-Token header."""
+    return bool(
+        request.cookies.get(SESSION_COOKIE_NAME)
+        or request.headers.get("X-Nexus-Token")
+    )
+
+
 def is_request_authenticated(request: Request) -> bool:
     if not is_auth_enabled():
         return True
@@ -50,8 +63,45 @@ def is_request_authenticated(request: Request) -> bool:
     return False
 
 
+def evaluate_request_authentication(
+    request: Request,
+    *,
+    allow_public_health_fastpath: bool = False,
+) -> bool:
+    """
+    Rate-limit-protected authentication evaluator for ALL entry points (public status/health
+    endpoints and protected routes alike):
+    - If auth is disabled (local workstation default): returns True without overhead.
+    - If request presents X-Nexus-Token or session cookie:
+      1. Enforces oracle-free pre-verification lockout (HTTP 429 if auth limiters saturated).
+      2. Verifies credentials.
+      3. Valid credentials pass cleanly WITHOUT consuming auth failure slots.
+      4. Invalid credentials charge both global and per-IP auth limiters (raising 429 on limit).
+    - If request presents NO credentials:
+      - When allow_public_health_fastpath=True (ordinary platform/liveness GET/HEAD /api/health
+        probes): returns False immediately with zero crypto/DB/disk work and WITHOUT coupling
+        to auth or unauth rate limiters so external auth/401 floods cannot crash-loop Render.
+      - On all other routes: charges bounded unauthenticated rate limiters to cap CPU load.
+    """
+    if not is_auth_enabled():
+        return True
+
+    if request_has_credentials(request):
+        enforce_auth_lockout_before_verify(request)
+        if is_request_authenticated(request):
+            return True
+        record_failed_auth_attempt(request)
+        return False
+
+    if allow_public_health_fastpath:
+        return False
+
+    enforce_unauthenticated_rate_limit(request)
+    return False
+
+
 async def enforce_access_control(request: Request) -> None:
-    if not is_request_authenticated(request):
+    if not evaluate_request_authentication(request):
         raise HTTPException(
             status_code=401,
             detail={

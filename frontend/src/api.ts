@@ -8,6 +8,45 @@ import type {
   ProviderInfo,
 } from './types';
 
+export const API_BASE_OVERRIDE_KEY = 'nexus_media_api_base_url_v1';
+
+export const DEFAULT_API_BASE_URL: string = (
+  import.meta.env.VITE_API_BASE_URL || ''
+)
+  .trim()
+  .replace(/\/+$/, '');
+
+export function getApiBaseUrl(): string {
+  try {
+    const override = localStorage.getItem(API_BASE_OVERRIDE_KEY);
+    if (override && override.trim()) {
+      return override.trim().replace(/\/+$/, '');
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return DEFAULT_API_BASE_URL;
+}
+
+export function setApiBaseUrlOverride(url: string): void {
+  const cleaned = url.trim().replace(/\/+$/, '');
+  try {
+    if (!cleaned) {
+      localStorage.removeItem(API_BASE_OVERRIDE_KEY);
+    } else {
+      localStorage.setItem(API_BASE_OVERRIDE_KEY, cleaned);
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+export function buildApiUrl(path: string): string {
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  const base = getApiBaseUrl();
+  return base ? `${base}${normalizedPath}` : normalizedPath;
+}
+
 export class ApiError extends Error {
   code: string;
   status: number;
@@ -41,7 +80,7 @@ async function parseError(resp: Response): Promise<ApiError> {
 }
 
 export async function fetchAuthStatus(): Promise<AuthStatusResponse> {
-  const resp = await fetch('/api/auth/status');
+  const resp = await fetch(buildApiUrl('/api/auth/status'));
   if (!resp.ok) throw await parseError(resp);
   return resp.json();
 }
@@ -49,7 +88,7 @@ export async function fetchAuthStatus(): Promise<AuthStatusResponse> {
 export async function loginWithAccessToken(
   token: string
 ): Promise<AuthStatusResponse> {
-  const resp = await fetch('/api/auth/session', {
+  const resp = await fetch(buildApiUrl('/api/auth/session'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ token }),
@@ -59,25 +98,25 @@ export async function loginWithAccessToken(
 }
 
 export async function logoutSession(): Promise<AuthStatusResponse> {
-  const resp = await fetch('/api/auth/logout', { method: 'POST' });
+  const resp = await fetch(buildApiUrl('/api/auth/logout'), { method: 'POST' });
   if (!resp.ok) throw await parseError(resp);
   return resp.json();
 }
 
 export async function fetchHealth(): Promise<HealthResponse> {
-  const resp = await fetch('/api/health');
+  const resp = await fetch(buildApiUrl('/api/health'));
   if (!resp.ok) throw await parseError(resp);
   return resp.json();
 }
 
 export async function fetchProviders(): Promise<ProviderInfo[]> {
-  const resp = await fetch('/api/providers');
+  const resp = await fetch(buildApiUrl('/api/providers'));
   if (!resp.ok) throw await parseError(resp);
   return resp.json();
 }
 
 export async function inspectMediaUrl(url: string): Promise<MediaInspectResponse> {
-  const resp = await fetch('/api/inspect', {
+  const resp = await fetch(buildApiUrl('/api/inspect'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ url }),
@@ -92,7 +131,7 @@ export async function createMediaJob(params: {
   resolution_id?: string | null;
   audio_bitrate_kbps?: number;
 }): Promise<JobResponse> {
-  const resp = await fetch('/api/jobs', {
+  const resp = await fetch(buildApiUrl('/api/jobs'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
@@ -102,13 +141,13 @@ export async function createMediaJob(params: {
 }
 
 export async function fetchJobs(): Promise<JobResponse[]> {
-  const resp = await fetch('/api/jobs');
+  const resp = await fetch(buildApiUrl('/api/jobs'));
   if (!resp.ok) throw await parseError(resp);
   return resp.json();
 }
 
 export async function cancelMediaJob(jobId: string): Promise<JobResponse> {
-  const resp = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+  const resp = await fetch(buildApiUrl(`/api/jobs/${encodeURIComponent(jobId)}/cancel`), {
     method: 'POST',
   });
   if (!resp.ok) throw await parseError(resp);
@@ -116,7 +155,7 @@ export async function cancelMediaJob(jobId: string): Promise<JobResponse> {
 }
 
 export async function retryMediaJob(jobId: string): Promise<JobResponse> {
-  const resp = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/retry`, {
+  const resp = await fetch(buildApiUrl(`/api/jobs/${encodeURIComponent(jobId)}/retry`), {
     method: 'POST',
   });
   if (!resp.ok) throw await parseError(resp);
@@ -124,7 +163,7 @@ export async function retryMediaJob(jobId: string): Promise<JobResponse> {
 }
 
 export async function deleteMediaJob(jobId: string): Promise<{ deleted: boolean; job_id: string }> {
-  const resp = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
+  const resp = await fetch(buildApiUrl(`/api/jobs/${encodeURIComponent(jobId)}`), {
     method: 'DELETE',
   });
   if (!resp.ok) throw await parseError(resp);
@@ -132,15 +171,23 @@ export async function deleteMediaJob(jobId: string): Promise<{ deleted: boolean;
 }
 
 export async function cleanupFinishedJobs(): Promise<CleanupResponse> {
-  const resp = await fetch('/api/jobs/cleanup', {
+  const resp = await fetch(buildApiUrl('/api/jobs/cleanup'), {
     method: 'POST',
   });
   if (!resp.ok) throw await parseError(resp);
   return resp.json();
 }
 
-export function getJobDownloadUrl(jobId: string): string {
-  return `/api/jobs/${encodeURIComponent(jobId)}/download`;
+export type DownloadUrlMode = 'attachment' | 'inline' | 'force_download';
+
+export function getJobDownloadUrl(
+  jobId: string,
+  mode: DownloadUrlMode = 'attachment'
+): string {
+  const base = buildApiUrl(`/api/jobs/${encodeURIComponent(jobId)}/download`);
+  if (mode === 'inline') return `${base}?disposition=inline`;
+  if (mode === 'force_download') return `${base}?force_download=1`;
+  return base;
 }
 
 export function formatBytes(bytes?: number | null): string {

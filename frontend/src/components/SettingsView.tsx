@@ -1,4 +1,6 @@
+import { useState } from 'react';
 import {
+  Globe,
   HardDrive,
   Lock,
   ShieldCheck,
@@ -6,13 +8,19 @@ import {
   SunMoon,
   Trash2,
 } from 'lucide-react';
-import { formatBytes } from '../api';
+import {
+  DEFAULT_API_BASE_URL,
+  formatBytes,
+  getApiBaseUrl,
+  setApiBaseUrlOverride,
+} from '../api';
 import type {
   HealthResponse,
   ProviderInfo,
   ThemeMode,
   UserPreferences,
 } from '../types';
+import { isCapacitorNative } from '../utils/platform';
 
 interface SettingsViewProps {
   preferences: UserPreferences;
@@ -25,6 +33,7 @@ interface SettingsViewProps {
   onOpenSafariGuide: () => void;
   authRequired: boolean;
   onLogout: () => void;
+  onServerUrlChanged?: () => void;
 }
 
 const BITRATES: Array<128 | 192 | 256 | 320> = [128, 192, 256, 320];
@@ -40,7 +49,32 @@ export function SettingsView({
   onOpenSafariGuide,
   authRequired,
   onLogout,
+  onServerUrlChanged,
 }: SettingsViewProps) {
+  const isNative = isCapacitorNative();
+  const [serverInput, setServerInput] = useState<string>(() => getApiBaseUrl());
+  const [serverNotice, setServerNotice] = useState<string | null>(null);
+
+  const handleSaveServerUrl = () => {
+    const trimmed = serverInput.trim().replace(/\/+$/, '');
+    if (trimmed && !/^https?:\/\/.+/i.test(trimmed)) {
+      setServerNotice('Укажите корректный URL с https:// или http://');
+      return;
+    }
+    setApiBaseUrlOverride(trimmed);
+    setServerInput(trimmed || DEFAULT_API_BASE_URL);
+    setServerNotice(
+      trimmed ? 'Адрес сервера сохранён. Проверка соединения...' : 'Восстановлен сервер по умолчанию.'
+    );
+    onServerUrlChanged?.();
+  };
+
+  const handleResetServerUrl = () => {
+    setApiBaseUrlOverride('');
+    setServerInput(DEFAULT_API_BASE_URL);
+    setServerNotice('Восстановлен стандартный облачный сервер.');
+    onServerUrlChanged?.();
+  };
   return (
     <div className="settings-grid">
       {/* Appearance & Defaults */}
@@ -114,23 +148,83 @@ export function SettingsView({
           </div>
         </div>
 
-        <div className="setting-row">
-          <div>
-            <div style={{ fontSize: '14px', fontWeight: 500 }}>
-              Установка PWA на iPhone и Android
+        {isNative ? (
+          <div className="setting-row">
+            <div>
+              <div style={{ fontSize: '14px', fontWeight: 500 }}>
+                Приложение Android (v0.1.1-beta)
+              </div>
+              <div className="card-subtitle">
+                Скачанные файлы сохраняются в системную папку «Загрузки» (Downloads)
+              </div>
             </div>
-            <div className="card-subtitle">
-              Автономный режим экрана «Домой» в Safari и Chrome
+            <span className="category-tag">Android 10+</span>
+          </div>
+        ) : (
+          <div className="setting-row">
+            <div>
+              <div style={{ fontSize: '14px', fontWeight: 500 }}>
+                Установка PWA на iPhone и Android
+              </div>
+              <div className="card-subtitle">
+                Автономный режим экрана «Домой» в Safari и Chrome
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={onOpenSafariGuide}
+            >
+              <Smartphone size={16} strokeWidth={1.5} />
+              <span>Инструкция Safari</span>
+            </button>
+          </div>
+        )}
+
+        <div className="setting-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: '10px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+            <div>
+              <div style={{ fontSize: '14px', fontWeight: 500, display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <Globe size={15} strokeWidth={1.5} />
+                <span>Адрес сервера обработки</span>
+              </div>
+              <div className="card-subtitle">
+                По умолчанию используется публичный HTTPS-узел. При желании можно указать свой сервер
+              </div>
             </div>
           </div>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={onOpenSafariGuide}
-          >
-            <Smartphone size={16} strokeWidth={1.5} />
-            <span>Инструкция Safari</span>
-          </button>
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            <input
+              type="url"
+              className="input-search"
+              style={{ flex: '1 1 220px', paddingLeft: '12px' }}
+              value={serverInput}
+              onChange={(e) => setServerInput(e.target.value)}
+              placeholder={DEFAULT_API_BASE_URL || 'https://...'}
+              aria-label="URL сервера обработки"
+            />
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={handleSaveServerUrl}
+            >
+              Применить
+            </button>
+            {DEFAULT_API_BASE_URL && serverInput !== DEFAULT_API_BASE_URL && (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={handleResetServerUrl}
+              >
+                Сбросить
+              </button>
+            )}
+          </div>
+          {serverNotice && (
+            <div className="card-subtitle" style={{ color: 'var(--accent)' }}>
+              {serverNotice}
+            </div>
+          )}
         </div>
       </section>
 
@@ -269,7 +363,9 @@ export function SettingsView({
               <div className="provider-item-top">
                 <span className="provider-name">{prov.name}</span>
                 <span className="category-tag">
-                  {prov.status === 'active'
+                  {prov.id === 'tiktok'
+                    ? 'Экспериментально / ограничен'
+                    : prov.status === 'active'
                     ? 'Публичный доступ'
                     : 'Ограниченный публичный режим'}
                 </span>

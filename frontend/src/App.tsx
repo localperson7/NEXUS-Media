@@ -1,4 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { App as CapApp } from '@capacitor/app';
+import { Keyboard } from '@capacitor/keyboard';
+import { StatusBar, Style } from '@capacitor/status-bar';
 import { RefreshCw, WifiOff } from 'lucide-react';
 import {
   ApiError,
@@ -10,15 +13,19 @@ import {
   fetchHealth,
   fetchJobs,
   fetchProviders,
+  getApiBaseUrl,
+  getJobDownloadUrl,
   inspectMediaUrl,
   logoutSession,
   mergeJobUpdate,
   retryMediaJob,
 } from './api';
+import { downloadFileToDevice, isCapacitorNative } from './utils/platform';
 import { AccessLockView } from './components/AccessLockView';
 import { ActiveJobsView } from './components/ActiveJobsView';
 import { CompletedView } from './components/CompletedView';
 import { FormatSelector } from './components/FormatSelector';
+import { IOSDownloadSheet } from './components/IOSDownloadSheet';
 import { MediaInspector } from './components/MediaInspector';
 import { MobileNav } from './components/MobileNav';
 import { SafariInstallSheet } from './components/SafariInstallSheet';
@@ -103,7 +110,10 @@ export function App() {
     useState<MediaInspectResponse | null>(null);
   const [submittingJob, setSubmittingJob] = useState<boolean>(false);
   const [retryingJobId, setRetryingJobId] = useState<string | null>(null);
-  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<{
+    tone: 'info' | 'warning';
+    text: string;
+  } | null>(null);
 
   const [jobs, setJobs] = useState<JobResponse[]>([]);
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -111,6 +121,7 @@ export function App() {
   const [cleaning, setCleaning] = useState<boolean>(false);
   const [cleanupMessage, setCleanupMessage] = useState<string | null>(null);
   const [safariGuideOpen, setSafariGuideOpen] = useState<boolean>(false);
+  const [iosSaveJob, setIosSaveJob] = useState<JobResponse | null>(null);
 
   // Sync theme attribute & theme-color meta tag
   useEffect(() => {
@@ -127,7 +138,67 @@ export function App() {
     } catch {
       // Ignore storage quota issues
     }
+    if (isCapacitorNative()) {
+      StatusBar.setStyle({
+        style: preferences.theme === 'dark' ? Style.Dark : Style.Light,
+      }).catch(() => {});
+      StatusBar.setBackgroundColor({
+        color: preferences.theme === 'dark' ? '#141415' : '#fafafa',
+      }).catch(() => {});
+    }
   }, [preferences]);
+
+  const backStateRef = useRef({
+    safariGuideOpen,
+    iosSaveJob,
+    activeTab,
+    hasInspected: Boolean(inspectedMedia),
+  });
+  backStateRef.current = {
+    safariGuideOpen,
+    iosSaveJob,
+    activeTab,
+    hasInspected: Boolean(inspectedMedia),
+  };
+
+  useEffect(() => {
+    if (!isCapacitorNative()) return;
+
+    const backPromise = CapApp.addListener('backButton', () => {
+      const st = backStateRef.current;
+      if (st.safariGuideOpen) {
+        setSafariGuideOpen(false);
+        return;
+      }
+      if (st.iosSaveJob) {
+        setIosSaveJob(null);
+        return;
+      }
+      if (st.activeTab !== 'home') {
+        setActiveTab('home');
+        return;
+      }
+      if (st.hasInspected) {
+        setInspectedMedia(null);
+        return;
+      }
+      CapApp.exitApp();
+    });
+
+    const kbShowPromise = Keyboard.addListener('keyboardWillShow', () => {
+      document.body.classList.add('keyboard-open');
+    });
+    const kbHidePromise = Keyboard.addListener('keyboardWillHide', () => {
+      document.body.classList.remove('keyboard-open');
+    });
+
+    return () => {
+      document.body.classList.remove('keyboard-open');
+      backPromise.then((h) => h.remove()).catch(() => {});
+      kbShowPromise.then((h) => h.remove()).catch(() => {});
+      kbHidePromise.then((h) => h.remove()).catch(() => {});
+    };
+  }, []);
 
   const updatePreferences = (patch: Partial<UserPreferences>) => {
     setPreferences((prev) => ({ ...prev, ...patch }));
@@ -207,7 +278,8 @@ export function App() {
 
   useEffect(() => {
     if (!actionNotice) return;
-    const t = window.setTimeout(() => setActionNotice(null), 4000);
+    const ms = actionNotice.tone === 'info' ? 8000 : 5000;
+    const t = window.setTimeout(() => setActionNotice(null), ms);
     return () => window.clearTimeout(t);
   }, [actionNotice]);
 
@@ -237,7 +309,9 @@ export function App() {
         setInspectError({
           code: 'SERVER_OFFLINE',
           message:
-            'Сервер NEXUS Media недоступен. Проверьте подключение к домашней сети или Tailscale.',
+            isCapacitorNative() || getApiBaseUrl()
+              ? 'Сервер NEXUS Media временно не отвечает. Если облачный узел спал, подождите 30–60 секунд и повторите попытку.'
+              : 'Сервер NEXUS Media недоступен. Проверьте подключение к сети или настройки сервера.',
         });
       }
     } finally {
@@ -293,9 +367,15 @@ export function App() {
     } catch (err) {
       if (handleApiAuthError(err)) return;
       if (err instanceof ApiError) {
-        setActionNotice(`Повторный запуск не удался: ${err.message}`);
+        setActionNotice({
+          tone: 'warning',
+          text: `Повторный запуск не удался: ${err.message}`,
+        });
       } else {
-        setActionNotice('Не удалось перезапустить задачу обработки');
+        setActionNotice({
+          tone: 'warning',
+          text: 'Не удалось перезапустить задачу обработки',
+        });
       }
     } finally {
       setRetryingJobId(null);
@@ -309,7 +389,10 @@ export function App() {
       refreshHealth();
     } catch (err) {
       if (!handleApiAuthError(err)) {
-        setActionNotice('Не удалось удалить запись из истории');
+        setActionNotice({
+          tone: 'warning',
+          text: 'Не удалось удалить запись из истории',
+        });
       }
     }
   };
@@ -337,6 +420,26 @@ export function App() {
       setAuthenticated(false);
       setJobs([]);
       setInspectedMedia(null);
+    }
+  };
+
+  const handleDownloadJob = async (job: JobResponse) => {
+    try {
+      const result = await downloadFileToDevice(
+        getJobDownloadUrl(job.job_id),
+        job.filename
+      );
+      if (result.method === 'android_download_manager') {
+        setActionNotice({
+          tone: 'info',
+          text: `Загрузка начата: ${result.filename} (папка «Загрузки» / Download)`,
+        });
+      }
+    } catch {
+      setActionNotice({
+        tone: 'warning',
+        text: 'Не удалось запустить загрузку файла на устройство',
+      });
     }
   };
 
@@ -446,7 +549,9 @@ export function App() {
                       : 'Нет связи с сервером обработки NEXUS Media'}
                   </div>
                   <div className="card-subtitle">
-                    Убедитесь, что домашний сервер запущен и Tailscale активен на iPhone
+                    {isCapacitorNative() || getApiBaseUrl()
+                      ? 'Проверьте интернет-соединение. Облачный узел может пробуждаться до 60 сек после простоя.'
+                      : 'Убедитесь, что сервер обработки запущен и доступен в вашей сети'}
                   </div>
                 </div>
               </div>
@@ -466,12 +571,14 @@ export function App() {
 
           {actionNotice && (
             <div
-              className="alert-box alert-warning"
+              className={`alert-box ${
+                actionNotice.tone === 'info' ? 'alert-info' : 'alert-warning'
+              }`}
               role="status"
               aria-live="polite"
               style={{ marginBottom: '16px' }}
             >
-              <span>{actionNotice}</span>
+              <span>{actionNotice.text}</span>
             </div>
           )}
 
@@ -506,6 +613,8 @@ export function App() {
               onCancelJob={handleCancelJob}
               onRetryJob={handleRetryJob}
               onDeleteJob={handleDeleteJob}
+              onOpenIOSSave={setIosSaveJob}
+              onDownloadJob={handleDownloadJob}
               onGoToInspector={() => setActiveTab('home')}
             />
           )}
@@ -517,11 +626,8 @@ export function App() {
               onCleanupAll={handleCleanupStorage}
               onRetryJob={handleRetryJob}
               onDeleteJob={handleDeleteJob}
-              onDownloadTriggered={(name) =>
-                setActionNotice(
-                  `Файл «${name}» передан в загрузки браузера / приложение «Файлы»`
-                )
-              }
+              onOpenIOSSave={setIosSaveJob}
+              onDownloadJob={handleDownloadJob}
               cleaning={cleaning}
               onGoToInspector={() => setActiveTab('home')}
             />
@@ -539,6 +645,13 @@ export function App() {
               onOpenSafariGuide={() => setSafariGuideOpen(true)}
               authRequired={authRequired}
               onLogout={handleLogout}
+              onServerUrlChanged={() => {
+                forceReconnect();
+                refreshSystemState();
+                fetchProviders()
+                  .then(setProviders)
+                  .catch(() => {});
+              }}
             />
           )}
         </main>
@@ -547,6 +660,12 @@ export function App() {
       <SafariInstallSheet
         open={safariGuideOpen}
         onClose={() => setSafariGuideOpen(false)}
+      />
+
+      <IOSDownloadSheet
+        job={iosSaveJob}
+        authRequired={authRequired}
+        onClose={() => setIosSaveJob(null)}
       />
     </div>
   );

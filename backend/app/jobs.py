@@ -1,6 +1,8 @@
 import asyncio
 import json
+import logging
 import shutil
+import threading
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
@@ -11,6 +13,7 @@ from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 from app.config import settings
 from app.database import JobDatabase
 from app.media_processor import MediaProcessingError, ProgressUpdate, process_media_job
+from app.process_utils import terminate_process_tree
 from app.models import (
     CleanupResponse,
     CreateJobRequest,
@@ -21,6 +24,35 @@ from app.models import (
     MediaInspectResponse,
     ResolutionOption,
 )
+
+logger = logging.getLogger("nexus_media.jobs")
+
+ACTIVE_JOB_STATUSES = {JobStatus.QUEUED, JobStatus.DOWNLOADING, JobStatus.CONVERTING}
+FINISHED_JOB_STATUSES = {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED}
+
+
+class JobQueueFullError(Exception):
+    """Raised when pending queue depth reaches settings.max_queued_jobs."""
+
+
+class StorageBudgetExceededError(Exception):
+    """Raised when temporary storage budget cannot accommodate a new job reservation."""
+
+
+def _safe_dir_size_bytes(path: Path) -> int:
+    total = 0
+    if not path.exists():
+        return 0
+    try:
+        for p in path.rglob("*"):
+            try:
+                if p.is_file():
+                    total += p.stat().st_size
+            except OSError:
+                continue
+    except OSError:
+        return total
+    return total
 
 
 def _utc_now() -> datetime:
@@ -77,6 +109,7 @@ class JobRecord:
     expires_at: Optional[datetime] = None
     task: Optional[asyncio.Task] = None
     active_process: Optional[asyncio.subprocess.Process] = None
+    reserved_bytes: int = 0
 
     def sync_file_state(self) -> bool:
         """Return True if file availability changed on disk."""
@@ -229,10 +262,44 @@ class JobManager:
         self._db = JobDatabase(db_path or settings.database_path)
         self._jobs: Dict[str, JobRecord] = {}
         self._semaphore = asyncio.Semaphore(settings.max_concurrent_jobs)
+        self._storage_lock = threading.RLock()
+        self._active_downloads: Dict[str, int] = {}
         self._subscribers: Set[asyncio.Queue[SSEEvent]] = set()
         self._event_seq: int = 0
         self._event_history: Deque[SSEEvent] = deque(maxlen=250)
         self.recover_from_database()
+
+    def begin_download(self, job_id: str) -> None:
+        with self._storage_lock:
+            self._active_downloads[job_id] = self._active_downloads.get(job_id, 0) + 1
+
+    def end_download(self, job_id: str) -> None:
+        with self._storage_lock:
+            cur = self._active_downloads.get(job_id, 0)
+            if cur <= 1:
+                self._active_downloads.pop(job_id, None)
+            else:
+                self._active_downloads[job_id] = cur - 1
+
+    def active_download_count(self, job_id: str) -> int:
+        with self._storage_lock:
+            return self._active_downloads.get(job_id, 0)
+
+    def _compute_peak_reservation(self, source_id: str, export_format: ExportFormat) -> int:
+        """
+        Estimate peak intermediate disk usage for a single executing job:
+        - Image original: 1x max_file_size_bytes
+        - Direct video/audio (source + FFmpeg output simultaneously): 2x max_file_size_bytes
+        - yt-dlp multi-stream (video + audio + merge + faststart): 3x if budget permits, else 2x
+        """
+        base = settings.max_file_size_bytes
+        if export_format == ExportFormat.IMAGE_ORIGINAL:
+            return base
+        if source_id != "direct":
+            if settings.max_total_storage_bytes == 0 or settings.max_total_storage_bytes >= base * 3:
+                return base * 3
+            return base * 2
+        return base * 2
 
     @property
     def database(self) -> JobDatabase:
@@ -358,7 +425,7 @@ class JobManager:
             self._persist(record)
         return record
 
-    def create_job(
+    def reserve_and_create_job(
         self,
         inspect_info: MediaInspectResponse,
         req: CreateJobRequest,
@@ -369,39 +436,89 @@ class JobManager:
         retry_of_job_id: Optional[str] = None,
         attempt_number: int = 1,
     ) -> JobRecord:
-        job_id = uuid.uuid4().hex[:12]
-        job_dir = settings.storage_root / job_id
-        job_dir.mkdir(parents=True, exist_ok=True)
+        """
+        Atomically enforce queue depth limit + concurrency-safe storage budget reservation
+        and register the JobRecord before spawning its background task (no TOCTOU window).
+        """
+        with self._storage_lock:
+            active_records = [r for r in self._jobs.values() if r.status in ACTIVE_JOB_STATUSES]
+            max_total_pending = settings.max_concurrent_jobs + settings.max_queued_jobs
+            if len(active_records) >= max_total_pending:
+                raise JobQueueFullError(
+                    f"Очередь задач заполнена (максимум активных: {settings.max_concurrent_jobs}, в очереди: {settings.max_queued_jobs})."
+                )
 
-        if req.export_format == ExportFormat.MP3:
-            category = ExportCategory.AUDIO_EXPORT
-        elif req.export_format == ExportFormat.IMAGE_ORIGINAL:
-            category = ExportCategory.IMAGE
-        else:
-            category = ExportCategory.VIDEO
+            # First job gets full peak intermediate reservation; queued jobs behind a full worker
+            # reserve 1x final output size until promoted to active execution.
+            peak_reserve = self._compute_peak_reservation(inspect_info.source_id, req.export_format)
+            running_count = sum(1 for r in active_records if r.status in {JobStatus.DOWNLOADING, JobStatus.CONVERTING})
+            new_reservation = peak_reserve if running_count < settings.max_concurrent_jobs else settings.max_file_size_bytes
 
-        record = JobRecord(
-            job_id=job_id,
-            url=inspect_info.url,
-            title=inspect_info.title,
-            source_id=inspect_info.source_id,
-            source_name=inspect_info.source_name,
-            media_type=inspect_info.media_type.value,
-            export_format=req.export_format,
-            export_category=category,
-            resolution_id=selected_resolution.id if selected_resolution else req.resolution_id,
-            resolution_label=selected_resolution.label if selected_resolution else None,
-            audio_bitrate_kbps=req.audio_bitrate_kbps,
-            requires_transcoding=requires_transcoding,
-            transcoding_note=transcoding_note,
-            thumbnail_url=inspect_info.thumbnail_url,
-            job_dir=job_dir,
-            retry_of_job_id=retry_of_job_id,
-            attempt_number=attempt_number,
-        )
-        self._jobs[job_id] = record
-        self._persist(record)
-        self._emit_event("job_update", record.to_response().model_dump(mode="json"))
+            if settings.max_total_storage_bytes > 0:
+                if not self.enforce_storage_budget(reserve_bytes=new_reservation):
+                    raise StorageBudgetExceededError(
+                        "Достигнут лимит временного хранилища контейнера. Дождитесь завершения текущих задач или очистите временные файлы."
+                    )
+
+            return self.create_job(
+                inspect_info=inspect_info,
+                req=req,
+                selected_resolution=selected_resolution,
+                requires_transcoding=requires_transcoding,
+                transcoding_note=transcoding_note,
+                allow_loopback=allow_loopback,
+                retry_of_job_id=retry_of_job_id,
+                attempt_number=attempt_number,
+                reserved_bytes=new_reservation,
+            )
+
+    def create_job(
+        self,
+        inspect_info: MediaInspectResponse,
+        req: CreateJobRequest,
+        selected_resolution: Optional[ResolutionOption],
+        requires_transcoding: bool,
+        transcoding_note: Optional[str],
+        allow_loopback: Optional[bool] = None,
+        retry_of_job_id: Optional[str] = None,
+        attempt_number: int = 1,
+        reserved_bytes: int = 0,
+    ) -> JobRecord:
+        with self._storage_lock:
+            job_id = uuid.uuid4().hex[:12]
+            job_dir = settings.storage_root / job_id
+            job_dir.mkdir(parents=True, exist_ok=True)
+
+            if req.export_format == ExportFormat.MP3:
+                category = ExportCategory.AUDIO_EXPORT
+            elif req.export_format == ExportFormat.IMAGE_ORIGINAL:
+                category = ExportCategory.IMAGE
+            else:
+                category = ExportCategory.VIDEO
+
+            record = JobRecord(
+                job_id=job_id,
+                url=inspect_info.url,
+                title=inspect_info.title,
+                source_id=inspect_info.source_id,
+                source_name=inspect_info.source_name,
+                media_type=inspect_info.media_type.value,
+                export_format=req.export_format,
+                export_category=category,
+                resolution_id=selected_resolution.id if selected_resolution else req.resolution_id,
+                resolution_label=selected_resolution.label if selected_resolution else None,
+                audio_bitrate_kbps=req.audio_bitrate_kbps,
+                requires_transcoding=requires_transcoding,
+                transcoding_note=transcoding_note,
+                thumbnail_url=inspect_info.thumbnail_url,
+                job_dir=job_dir,
+                retry_of_job_id=retry_of_job_id,
+                attempt_number=attempt_number,
+                reserved_bytes=reserved_bytes,
+            )
+            self._jobs[job_id] = record
+            self._persist(record)
+            self._emit_event("job_update", record.to_response().model_dump(mode="json"))
 
         record.task = asyncio.create_task(
             self._execute_job(
@@ -443,6 +560,17 @@ class JobManager:
             async with self._semaphore:
                 if record.status == JobStatus.CANCELLED:
                     return
+                # Promote reservation to full peak workspace requirement and evict finished files if needed
+                with self._storage_lock:
+                    record.reserved_bytes = self._compute_peak_reservation(
+                        record.source_id, record.export_format
+                    )
+                    if settings.max_total_storage_bytes > 0:
+                        if not self.enforce_storage_budget(exclude_job_id=record.job_id):
+                            raise MediaProcessingError(
+                                "STORAGE_BUDGET_EXCEEDED",
+                                "Недостаточно временного хранилища контейнера для выполнения задачи.",
+                            )
                 update_progress(
                     ProgressUpdate(
                         status=JobStatus.DOWNLOADING,
@@ -480,8 +608,10 @@ class JobManager:
                 record.file_expired = False
                 record.completed_at = now
                 record.expires_at = now + timedelta(seconds=settings.job_ttl_seconds)
+                record.reserved_bytes = 0
                 self._persist(record)
                 self._emit_event("job_update", record.to_response().model_dump(mode="json"))
+                self.enforce_storage_budget(exclude_job_id=record.job_id)
 
         except asyncio.CancelledError:
             record.status = JobStatus.CANCELLED
@@ -489,6 +619,7 @@ class JobManager:
             record.speed_bytes_per_sec = None
             record.eta_seconds = None
             record.file_available = False
+            record.reserved_bytes = 0
             shutil.rmtree(record.job_dir, ignore_errors=True)
             self._persist(record)
             self._emit_event("job_update", record.to_response().model_dump(mode="json"))
@@ -501,6 +632,7 @@ class JobManager:
                 record.speed_bytes_per_sec = None
                 record.eta_seconds = None
                 record.file_available = False
+                record.reserved_bytes = 0
                 shutil.rmtree(record.job_dir, ignore_errors=True)
                 self._persist(record)
                 self._emit_event("job_update", record.to_response().model_dump(mode="json"))
@@ -513,9 +645,15 @@ class JobManager:
                 record.speed_bytes_per_sec = None
                 record.eta_seconds = None
                 record.file_available = False
+                record.reserved_bytes = 0
                 shutil.rmtree(record.job_dir, ignore_errors=True)
-                self._persist(record)
+                try:
+                    self._persist(record)
+                except Exception:
+                    logger.exception("Failed to persist failed job state for %s", record.job_id)
                 self._emit_event("job_update", record.to_response().model_dump(mode="json"))
+        finally:
+            record.reserved_bytes = 0
 
     async def cancel_job(self, job_id: str) -> Optional[JobRecord]:
         record = self._jobs.get(job_id)
@@ -534,14 +672,8 @@ class JobManager:
         record.file_available = False
 
         proc = record.active_process
-        if proc is not None and proc.returncode is None:
-            try:
-                proc.terminate()
-                await asyncio.sleep(0.1)
-                if proc.returncode is None:
-                    proc.kill()
-            except ProcessLookupError:
-                pass
+        if proc is not None:
+            await terminate_process_tree(proc, grace_seconds=0.4, force=False)
 
         if record.task and not record.task.done():
             record.task.cancel()
@@ -550,10 +682,32 @@ class JobManager:
             except asyncio.CancelledError:
                 pass
 
+        record.reserved_bytes = 0
         shutil.rmtree(record.job_dir, ignore_errors=True)
         self._persist(record)
         self._emit_event("job_update", record.to_response().model_dump(mode="json"))
         return record
+
+    async def shutdown_active_jobs(self) -> None:
+        """
+        Cleanly terminate all active job tasks and their isolated subprocess trees
+        during server shutdown so no orphan yt-dlp/ffmpeg processes survive container stop.
+        """
+        active_records = [
+            rec for rec in list(self._jobs.values())
+            if rec.status in ACTIVE_JOB_STATUSES or (rec.task is not None and not rec.task.done())
+        ]
+        for rec in active_records:
+            proc = rec.active_process
+            if proc is not None:
+                await terminate_process_tree(proc, grace_seconds=0.3, force=False)
+            if rec.task is not None and not rec.task.done():
+                rec.task.cancel()
+                try:
+                    await asyncio.wait_for(rec.task, timeout=2.0)
+                except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                    pass
+            rec.reserved_bytes = 0
 
     async def delete_job_record(self, job_id: str) -> bool:
         """Delete a single job from history (and clean its files if present)."""
@@ -573,65 +727,140 @@ class JobManager:
     def cleanup_expired_jobs(self, force_all_finished: bool = False) -> CleanupResponse:
         """
         Remove expired (or all finished, when forced) temporary files from disk
-        WITHOUT deleting or corrupting SQLite historical records.
+        WITHOUT deleting or corrupting SQLite historical records, active jobs,
+        or files currently being streamed to a client.
+        Resilient to transient filesystem OSError / FileNotFoundError races.
         """
-        now = _utc_now()
-        removed_files_count = 0
-        freed_bytes = 0
-        history_preserved = 0
+        with self._storage_lock:
+            now = _utc_now()
+            removed_files_count = 0
+            freed_bytes = 0
+            history_preserved = 0
 
-        for job_id, record in list(self._jobs.items()):
-            is_expired = (
-                record.expires_at is not None and now >= record.expires_at
-            ) or (
-                now - record.created_at > timedelta(seconds=settings.job_ttl_seconds)
-            )
-            is_finished = record.status in {
-                JobStatus.COMPLETED,
-                JobStatus.FAILED,
-                JobStatus.CANCELLED,
+            for job_id, record in list(self._jobs.items()):
+                if record.status in ACTIVE_JOB_STATUSES:
+                    continue
+                if self._active_downloads.get(job_id, 0) > 0:
+                    continue
+
+                is_expired = (
+                    record.expires_at is not None and now >= record.expires_at
+                ) or (
+                    now - record.created_at > timedelta(seconds=settings.job_ttl_seconds)
+                )
+                is_finished = record.status in FINISHED_JOB_STATUSES
+
+                if is_finished and (force_all_finished or is_expired):
+                    had_disk_dir = record.job_dir.exists()
+                    if had_disk_dir:
+                        freed_bytes += _safe_dir_size_bytes(record.job_dir)
+                        shutil.rmtree(record.job_dir, ignore_errors=True)
+                        removed_files_count += 1
+
+                    if record.file_available or not record.file_expired or record.output_path is not None:
+                        record.file_available = False
+                        record.file_expired = True
+                        record.output_path = None
+                        self._persist(record)
+                        self._emit_event("job_update", record.to_response().model_dump(mode="json"))
+
+                    history_preserved += 1
+
+            # Clean up any orphan directories in storage_root not belonging to active or downloadable jobs
+            protected_ids = {
+                jid
+                for jid, rec in self._jobs.items()
+                if rec.status in ACTIVE_JOB_STATUSES
+                or rec.file_available
+                or self._active_downloads.get(jid, 0) > 0
             }
+            if settings.storage_root.exists():
+                try:
+                    children = list(settings.storage_root.iterdir())
+                except OSError:
+                    children = []
+                for child in children:
+                    try:
+                        if child.is_dir() and child.name not in protected_ids:
+                            freed_bytes += _safe_dir_size_bytes(child)
+                            shutil.rmtree(child, ignore_errors=True)
+                            removed_files_count += 1
+                    except OSError:
+                        continue
 
-            if is_finished and (force_all_finished or is_expired):
-                had_disk_dir = record.job_dir.exists()
-                if had_disk_dir:
-                    for f in record.job_dir.rglob("*"):
-                        if f.is_file():
-                            freed_bytes += f.stat().st_size
-                    shutil.rmtree(record.job_dir, ignore_errors=True)
-                    removed_files_count += 1
+            return CleanupResponse(
+                removed_jobs=removed_files_count,
+                freed_bytes=freed_bytes,
+                history_preserved=history_preserved,
+                message=f"Удалено временных файлов: {removed_files_count} (история задач сохранена)",
+            )
 
-                if record.file_available or not record.file_expired or record.output_path is not None:
-                    record.file_available = False
-                    record.file_expired = True
-                    record.output_path = None
-                    self._persist(record)
-                    self._emit_event("job_update", record.to_response().model_dump(mode="json"))
+    def get_storage_usage_bytes(self) -> int:
+        return _safe_dir_size_bytes(settings.storage_root)
 
-                history_preserved += 1
+    def get_committed_storage_bytes(self) -> int:
+        """
+        Concurrency-safe storage accounting:
+        actual disk usage PLUS any unmaterialized peak reservations held by queued/active jobs.
+        """
+        with self._storage_lock:
+            disk_total = _safe_dir_size_bytes(settings.storage_root)
+            extra_reserved = 0
+            for rec in self._jobs.values():
+                if rec.status in ACTIVE_JOB_STATUSES and rec.reserved_bytes > 0:
+                    actual_dir = _safe_dir_size_bytes(rec.job_dir)
+                    if rec.reserved_bytes > actual_dir:
+                        extra_reserved += rec.reserved_bytes - actual_dir
+            return disk_total + extra_reserved
 
-        # Clean up any orphan directories in storage_root not belonging to active jobs
-        active_ids = {
-            jid
-            for jid, rec in self._jobs.items()
-            if rec.status in {JobStatus.QUEUED, JobStatus.DOWNLOADING, JobStatus.CONVERTING}
-            or rec.file_available
-        }
-        if settings.storage_root.exists():
-            for child in settings.storage_root.iterdir():
-                if child.is_dir() and child.name not in active_ids:
-                    for f in child.rglob("*"):
-                        if f.is_file():
-                            freed_bytes += f.stat().st_size
-                    shutil.rmtree(child, ignore_errors=True)
-                    removed_files_count += 1
+    def enforce_storage_budget(
+        self,
+        reserve_bytes: int = 0,
+        exclude_job_id: Optional[str] = None,
+    ) -> bool:
+        """
+        Enforce bounded total temporary-storage budget when settings.max_total_storage_bytes > 0.
+        Accounts for actual disk files AND active/queued job reservations.
+        First removes expired files, then evicts oldest finished files (never active jobs or
+        files currently being downloaded unless no other evictable files exist) until
+        (committed_usage + reserve_bytes) <= max_total_storage_bytes.
+        Returns True if within budget, False if active/protected files still exceed budget.
+        """
+        budget = settings.max_total_storage_bytes
+        if budget <= 0:
+            return True
 
-        return CleanupResponse(
-            removed_jobs=removed_files_count,
-            freed_bytes=freed_bytes,
-            history_preserved=history_preserved,
-            message=f"Удалено временных файлов: {removed_files_count} (история задач сохранена)",
-        )
+        with self._storage_lock:
+            self.cleanup_expired_jobs(force_all_finished=False)
+            committed = self.get_committed_storage_bytes()
+            if committed + reserve_bytes <= budget:
+                return True
+
+            # Evict oldest finished jobs with files on disk (NEVER active jobs, excluded job, or active downloads)
+            evictable = sorted(
+                [
+                    rec
+                    for rec in self._jobs.values()
+                    if rec.job_id != exclude_job_id
+                    and rec.status in FINISHED_JOB_STATUSES
+                    and self._active_downloads.get(rec.job_id, 0) == 0
+                    and rec.job_dir.exists()
+                ],
+                key=lambda r: r.completed_at or r.created_at,
+            )
+            for rec in evictable:
+                if committed + reserve_bytes <= budget:
+                    break
+                dir_bytes = _safe_dir_size_bytes(rec.job_dir)
+                shutil.rmtree(rec.job_dir, ignore_errors=True)
+                committed = max(0, committed - dir_bytes)
+                rec.file_available = False
+                rec.file_expired = True
+                rec.output_path = None
+                self._persist(rec)
+                self._emit_event("job_update", rec.to_response().model_dump(mode="json"))
+
+            return self.get_committed_storage_bytes() + reserve_bytes <= budget
 
 
 job_manager = JobManager()

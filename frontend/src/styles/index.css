@@ -629,6 +629,179 @@ pre,
   color: var(--text-primary);
 }
 
+.alert-info {
+  background-color: var(--accent-subtle);
+  border-color: var(--accent-border);
+  color: var(--text-primary);
+}
+
+.ios-download-fallback-row {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.ios-fallback-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--text-secondary);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.ios-fallback-link:hover,
+.ios-fallback-link:focus-visible {
+  color: var(--text-primary);
+}
+
+.ios-save-sheet {
+  max-height: 90dvh;
+  overflow-y: auto;
+}
+
+.ios-save-filename {
+  word-break: break-word;
+  color: var(--text-primary);
+}
+
+.ios-save-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  background-color: var(--bg-raised);
+  border: 1px solid var(--border-hairline);
+  font-size: 14px;
+  color: var(--text-secondary);
+}
+
+.ios-save-primary-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ios-safari-share-row {
+  margin-top: 2px;
+}
+
+.ios-handoff-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background-color: var(--bg-raised);
+  border: 1px solid var(--border-hairline);
+}
+
+.ios-handoff-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.ios-longpress-target {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background-color: var(--bg-card);
+  border: 1px dashed var(--border-strong);
+  color: var(--text-primary);
+  text-decoration: none;
+  font-size: 13px;
+  line-height: 18px;
+  -webkit-touch-callout: default;
+  user-select: none;
+  transition: border-color 140ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ios-longpress-target:hover,
+.ios-longpress-target:focus-visible {
+  border-color: var(--accent);
+  background-color: var(--accent-subtle);
+}
+
+.ios-longpress-target svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.ios-longpress-compact {
+  align-items: center;
+  padding: 10px 12px;
+  color: var(--text-secondary);
+}
+
+.ios-longpress-compact svg {
+  margin-top: 0;
+}
+
+.ios-longpress-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ios-longpress-text strong {
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.ios-longpress-text span {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.ios-error-row {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.ios-save-secondary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ios-save-secondary-actions .btn {
+  flex: 1 1 160px;
+}
+
+.ios-inline-preview {
+  padding: 12px;
+  border-radius: 10px;
+  background-color: var(--bg-deep);
+  border: 1px solid var(--border-hairline);
+}
+
+.ios-inline-preview-img,
+.ios-inline-preview-video {
+  width: 100%;
+  max-height: 44dvh;
+  border-radius: 8px;
+  object-fit: contain;
+  display: block;
+  background-color: #000;
+}
+
+.ios-save-fallback-box {
+  padding-top: 12px;
+  border-top: 1px solid var(--border-hairline);
+}
+
 .alert-code {
   font-family: 'IBM Plex Mono', monospace;
   font-size: 12px;
@@ -1486,5 +1659,37 @@ pre,
     border-color: var(--border-hairline);
     color: var(--text-primary);
     font-weight: 500;
+  }
+
+  body.keyboard-open .mobile-bottom-nav {
+    display: none;
+  }
+
+  body.keyboard-open .main-workspace {
+    padding-bottom: 24px;
+  }
+}
+
+@media (max-width: 400px) {
+  .main-workspace {
+    padding: 12px 12px calc(84px + env(safe-area-inset-bottom, 0px)) 12px;
+  }
+
+  .surface-card {
+    padding: 14px;
+  }
+
+  .mobile-bottom-nav {
+    padding: 6px 6px calc(6px + env(safe-area-inset-bottom, 0px)) 6px;
+  }
+
+  .mobile-nav-btn {
+    font-size: 11px;
+  }
+
+  .setting-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
   }
 }

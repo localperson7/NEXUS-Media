@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: nexus-media-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./deploy/public-beta/Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      - key: NEXUS_MEDIA_CORS_ORIGINS
+        value: https://localhost,http://localhost,capacitor://localhost
+      - key: NEXUS_MEDIA_TRUST_PROXY_HEADERS
+        value: "true"
+      - key: NEXUS_MEDIA_DISABLE_API_DOCS
+        value: "true"
+      - key: NEXUS_MEDIA_DISABLE_VIDEO_TRANSCODING
+        value: "true"
+      - key: NEXUS_MEDIA_ENFORCE_YTDLP_EGRESS_PROXY
+        value: "true"
+      - key: NEXUS_MEDIA_DISABLE_YTDLP_GENERIC_EXTRACTOR
+        value: "true"
+      - key: NEXUS_MEDIA_MAX_FILE_SIZE_BYTES
+        value: "26214400"
+      - key: NEXUS_MEDIA_MAX_CONCURRENT_JOBS
+        value: "1"
+      - key: NEXUS_MEDIA_MAX_DURATION_SECONDS
+        value: "600"
+      - key: NEXUS_MEDIA_JOB_TTL_SECONDS
+        value: "900"
+      - key: NEXUS_MEDIA_MAX_TOTAL_STORAGE_BYTES
+        value: "104857600"
+      - key: NEXUS_MEDIA_RATE_LIMIT_PER_MINUTE
+        value: "15"

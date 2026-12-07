@@ -1,4 +1,4 @@
-const CACHE_NAME = 'nexus-media-shell-v2';
+const CACHE_NAME = 'nexus-media-shell-v5';
 const APP_SHELL_ASSETS = [
   '/',
   '/index.html',

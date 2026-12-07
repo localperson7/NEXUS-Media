@@ -262,10 +262,16 @@ export function MediaInspector({
       <div className="source-strip">
         <div className="source-tags">
           <span className="source-tag">YouTube</span>
-          <span className="source-tag">TikTok</span>
           <span className="source-tag">Instagram</span>
           <span className="source-tag">Pinterest</span>
           <span className="source-tag">Прямые файлы (MP4 / MP3 / JPG / PNG)</span>
+          <span
+            className="source-tag"
+            title="TikTok сейчас экспериментальный и может быть недоступен на облачном сервере"
+            style={{ opacity: 0.72 }}
+          >
+            TikTok (эксперим. / ограничен)
+          </span>
         </div>
 
         <div className="sample-links">

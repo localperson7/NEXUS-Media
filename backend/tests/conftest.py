@@ -10,7 +10,7 @@ from PIL import Image, ImageDraw
 
 from app.config import settings
 from app.jobs import job_manager
-from app.rate_limit import rate_limiter
+from app.rate_limit import reset_all_rate_limiters
 
 
 class QuietHTTPRequestHandler(SimpleHTTPRequestHandler):
@@ -20,7 +20,7 @@ class QuietHTTPRequestHandler(SimpleHTTPRequestHandler):
 
 @pytest.fixture(autouse=True)
 def reset_rate_limiter_and_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    rate_limiter.reset()
+    reset_all_rate_limiters()
     isolated_storage = tmp_path / "tmp_jobs"
     isolated_storage.mkdir(parents=True, exist_ok=True)
     isolated_db = tmp_path / "storage" / "test_nexus_media.db"

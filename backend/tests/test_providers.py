@@ -64,6 +64,9 @@ def test_provider_routing():
     assert provider_registry.resolve_provider("https://www.youtube.com/watch?v=dQw4w9WgXcQ").provider_id == "youtube"
     assert provider_registry.resolve_provider("https://youtu.be/dQw4w9WgXcQ").provider_id == "youtube"
     assert provider_registry.resolve_provider("https://www.tiktok.com/@user/video/123456").provider_id == "tiktok"
+    assert provider_registry.resolve_provider("https://vt.tiktok.com/ZSsJjxfNT/").provider_id == "tiktok"
+    assert provider_registry.resolve_provider("https://vm.tiktok.com/ZSsJjxfNT/").provider_id == "tiktok"
+    assert provider_registry.resolve_provider("https://m.tiktok.com/v/123456.html").provider_id == "tiktok"
     assert provider_registry.resolve_provider("https://www.instagram.com/reel/ABC123/").provider_id == "instagram"
     assert provider_registry.resolve_provider("https://ru.pinterest.com/pin/123456789/").provider_id == "pinterest"
     assert provider_registry.resolve_provider("https://cdn.example.org/files/clip.mp4").provider_id == "direct"
@@ -87,8 +90,31 @@ def test_error_translation():
         "ERROR: [vm.tiktok] abc: Unable to download webpage: _ssl.c:1018: The handshake operation timed out",
         "TikTok",
     )
-    assert tls_err.code == "SOURCE_NETWORK_TIMEOUT"
+    assert tls_err.code == "TIKTOK_NETWORK_BLOCKED"
     assert tls_err.status_code == 504
+    assert "TLS" in tls_err.message
+    assert "TikTok" in tls_err.message
+
+    generic_tls_err = _translate_ytdlp_error(
+        "ERROR: [youtube] xyz: _ssl.c:1018: The handshake operation timed out",
+        "YouTube",
+    )
+    assert generic_tls_err.code == "SOURCE_NETWORK_TIMEOUT"
+    assert generic_tls_err.status_code == 504
+
+    dns_err = _translate_ytdlp_error(
+        "ERROR: [vm.tiktok] abc: Unable to download webpage: <urlopen error [Errno -3] Temporary failure in name resolution>",
+        "TikTok",
+    )
+    assert dns_err.code == "SOURCE_DNS_ERROR"
+    assert dns_err.status_code == 502
+
+    blocked_err = _translate_ytdlp_error(
+        "ERROR: [TikTok] 123: Your IP address is blocked from accessing this post",
+        "TikTok",
+    )
+    assert blocked_err.code == "SOURCE_RESTRICTED"
+    assert blocked_err.status_code == 403
 
     rate_err = _translate_ytdlp_error("ERROR: HTTP Error 429: Too Many Requests", "YouTube")
     assert rate_err.code == "SOURCE_RATE_LIMITED"

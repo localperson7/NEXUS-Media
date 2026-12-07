@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Download,
   RotateCcw,
+  Share,
   Trash2,
   XCircle,
 } from 'lucide-react';
@@ -16,6 +17,7 @@ import {
   getJobDownloadUrl,
 } from '../api';
 import type { JobResponse } from '../types';
+import { isIOSDevice } from '../utils/platform';
 
 interface ActiveJobsViewProps {
   jobs: JobResponse[];
@@ -23,6 +25,9 @@ interface ActiveJobsViewProps {
   onCancelJob: (jobId: string) => void;
   onRetryJob: (jobId: string) => void;
   onDeleteJob: (jobId: string) => void;
+  onOpenIOSSave?: (job: JobResponse) => void;
+  onDownloadJob?: (job: JobResponse) => void;
+  isIOSOverride?: boolean;
   onGoToInspector: () => void;
 }
 
@@ -59,8 +64,12 @@ export function ActiveJobsView({
   onCancelJob,
   onRetryJob,
   onDeleteJob,
+  onOpenIOSSave,
+  onDownloadJob,
+  isIOSOverride,
   onGoToInspector,
 }: ActiveJobsViewProps) {
+  const isIOS = isIOSOverride ?? isIOSDevice();
   if (jobs.length === 0) {
     return (
       <section className="surface-card empty-state">
@@ -145,16 +154,33 @@ export function ActiveJobsView({
                   </button>
                 )}
 
-                {isCompleted && job.file_available && (
-                  <a
-                    href={getJobDownloadUrl(job.job_id)}
-                    download={job.filename || undefined}
-                    className="btn btn-primary"
-                  >
-                    <Download size={16} strokeWidth={1.5} />
-                    <span>Скачать файл</span>
-                  </a>
-                )}
+                {isCompleted &&
+                  job.file_available &&
+                  (isIOS ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => onOpenIOSSave?.(job)}
+                    >
+                      <Share size={16} strokeWidth={1.5} />
+                      <span>Сохранить на iPhone</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => {
+                        if (onDownloadJob) {
+                          onDownloadJob(job);
+                        } else {
+                          window.location.assign(getJobDownloadUrl(job.job_id));
+                        }
+                      }}
+                    >
+                      <Download size={16} strokeWidth={1.5} />
+                      <span>Скачать файл</span>
+                    </button>
+                  ))}
 
                 {(isFailed || isCancelled || (isCompleted && !job.file_available)) && (
                   <button

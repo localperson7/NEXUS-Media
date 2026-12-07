@@ -10,10 +10,12 @@ import {
   Film,
   RotateCcw,
   Search,
+  Share,
   Trash2,
 } from 'lucide-react';
 import { formatBytes, formatTimestamp, getJobDownloadUrl } from '../api';
 import type { JobResponse } from '../types';
+import { isIOSDevice } from '../utils/platform';
 
 type HistoryFilter = 'all' | 'available' | 'archived';
 
@@ -23,7 +25,9 @@ interface CompletedViewProps {
   onCleanupAll: () => void;
   onRetryJob: (jobId: string) => void;
   onDeleteJob: (jobId: string) => void;
-  onDownloadTriggered?: (filename: string) => void;
+  onOpenIOSSave?: (job: JobResponse) => void;
+  onDownloadJob?: (job: JobResponse) => void;
+  isIOSOverride?: boolean;
   cleaning: boolean;
   onGoToInspector: () => void;
 }
@@ -34,12 +38,15 @@ export function CompletedView({
   onCleanupAll,
   onRetryJob,
   onDeleteJob,
-  onDownloadTriggered,
+  onOpenIOSSave,
+  onDownloadJob,
+  isIOSOverride,
   cleaning,
   onGoToInspector,
 }: CompletedViewProps) {
   const [filter, setFilter] = useState<HistoryFilter>('all');
   const [query, setQuery] = useState<string>('');
+  const isIOS = isIOSOverride ?? isIOSDevice();
 
   const availableCount = useMemo(
     () => historyJobs.filter((j) => j.status === 'completed' && j.file_available).length,
@@ -292,17 +299,31 @@ export function CompletedView({
 
                   <div className="job-actions-group">
                     {isDownloadable ? (
-                      <a
-                        href={getJobDownloadUrl(job.job_id)}
-                        download={job.filename || undefined}
-                        className="btn btn-primary"
-                        onClick={() =>
-                          onDownloadTriggered?.(job.filename || job.title)
-                        }
-                      >
-                        <Download size={16} strokeWidth={1.5} />
-                        <span>Скачать на устройство</span>
-                      </a>
+                      isIOS ? (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={() => onOpenIOSSave?.(job)}
+                        >
+                          <Share size={16} strokeWidth={1.5} />
+                          <span>Сохранить на iPhone</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={() => {
+                            if (onDownloadJob) {
+                              onDownloadJob(job);
+                            } else {
+                              window.location.assign(getJobDownloadUrl(job.job_id));
+                            }
+                          }}
+                        >
+                          <Download size={16} strokeWidth={1.5} />
+                          <span>Скачать на устройство</span>
+                        </button>
+                      )
                     ) : (
                       <button
                         type="button"

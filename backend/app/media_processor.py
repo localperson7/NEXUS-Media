@@ -11,13 +11,29 @@ import httpx
 from PIL import Image, UnidentifiedImageError
 
 from app.config import settings
+from app.egress_proxy import ytdlp_egress_proxy
+from app.process_utils import (
+    release_isolated_pgid,
+    spawn_isolated_subprocess,
+    terminate_process_tree,
+)
 from app.models import (
     ExportFormat,
     JobStatus,
     MediaInspectResponse,
     ResolutionOption,
 )
-from app.security import sanitize_filename, validate_and_resolve_url
+from app.security import (
+    MediaSecurityError,
+    _extract_security_error,
+    create_ssrf_safe_async_client,
+    sanitize_filename,
+    validate_and_resolve_url,
+    verify_response_peer_ip,
+)
+
+# Guard against image decompression bombs on constrained 512 MiB containers
+Image.MAX_IMAGE_PIXELS = 25_000_000
 
 
 @dataclass
@@ -79,88 +95,100 @@ async def _stream_download_direct(
     }
 
     total_written = 0
-    async with httpx.AsyncClient(
-        follow_redirects=False,
-        timeout=httpx.Timeout(60.0, connect=10.0),
-        headers=headers,
-    ) as client:
-        for _ in range(6):
-            async with client.stream("GET", current_url) as resp:
-                if resp.status_code in {301, 302, 303, 307, 308} and resp.headers.get("location"):
-                    from urllib.parse import urljoin
+    try:
+        async with create_ssrf_safe_async_client(
+            timeout=httpx.Timeout(60.0, connect=10.0),
+            headers=headers,
+            allow_loopback=allow_loopback,
+        ) as client:
+            for _ in range(6):
+                async with client.stream("GET", current_url) as resp:
+                    verify_response_peer_ip(resp, allow_loopback=allow_loopback)
+                    if resp.status_code in {301, 302, 303, 307, 308} and resp.headers.get("location"):
+                        from urllib.parse import urljoin
 
-                    next_target = urljoin(current_url, resp.headers["location"])
-                    current_url = validate_and_resolve_url(next_target, allow_loopback=allow_loopback)
-                    continue
+                        next_target = urljoin(current_url, resp.headers["location"])
+                        current_url = validate_and_resolve_url(next_target, allow_loopback=allow_loopback)
+                        continue
 
-                if resp.status_code >= 400:
-                    raise MediaProcessingError(
-                        "DOWNLOAD_HTTP_ERROR",
-                        f"Сервер источника вернул ошибку HTTP {resp.status_code} при загрузке файла.",
+                    if resp.status_code >= 400:
+                        raise MediaProcessingError(
+                            "DOWNLOAD_HTTP_ERROR",
+                            f"Сервер источника вернул ошибку HTTP {resp.status_code} при загрузке файла.",
+                        )
+
+                    cl_header = resp.headers.get("content-length")
+                    expected_total = int(cl_header) if (cl_header and cl_header.isdigit()) else 0
+                    if expected_total > settings.max_file_size_bytes:
+                        raise MediaProcessingError(
+                            "LIMIT_EXCEEDED",
+                            f"Файл превышает допустимый размер ({settings.max_file_size_bytes // (1024 * 1024)} МБ).",
+                        )
+
+                    start_ts = time.monotonic()
+                    last_emit_ts = 0.0
+                    on_progress(
+                        ProgressUpdate(
+                            status=JobStatus.DOWNLOADING,
+                            stage_label="Загрузка исходного потока...",
+                            progress_percent=0.0,
+                            progress_known=expected_total > 0,
+                        )
                     )
 
-                cl_header = resp.headers.get("content-length")
-                expected_total = int(cl_header) if (cl_header and cl_header.isdigit()) else 0
-                if expected_total > settings.max_file_size_bytes:
-                    raise MediaProcessingError(
-                        "LIMIT_EXCEEDED",
-                        f"Файл превышает допустимый размер ({settings.max_file_size_bytes // (1024 * 1024)} МБ).",
-                    )
-
-                start_ts = time.monotonic()
-                last_emit_ts = 0.0
-                on_progress(
-                    ProgressUpdate(
-                        status=JobStatus.DOWNLOADING,
-                        stage_label="Загрузка исходного потока...",
-                        progress_percent=0.0,
-                        progress_known=expected_total > 0,
-                    )
-                )
-
-                with dest_path.open("wb") as f:
-                    async for chunk in resp.aiter_bytes(chunk_size=65536):
-                        total_written += len(chunk)
-                        if total_written > settings.max_file_size_bytes:
-                            raise MediaProcessingError(
-                                "LIMIT_EXCEEDED",
-                                f"Превышен лимит размера загружаемого файла ({settings.max_file_size_bytes // (1024 * 1024)} МБ).",
-                            )
-                        f.write(chunk)
-
-                        now_ts = time.monotonic()
-                        if now_ts - last_emit_ts >= 0.2 or (expected_total > 0 and total_written >= expected_total):
-                            last_emit_ts = now_ts
-                            elapsed = max(0.001, now_ts - start_ts)
-                            speed_bps = total_written / elapsed if elapsed >= 0.02 else None
-                            if expected_total > 0:
-                                pct = round(min(100.0, (total_written / expected_total) * 100.0), 1)
-                                remaining = max(0, expected_total - total_written)
-                                eta = int(round(remaining / speed_bps)) if (speed_bps and speed_bps > 0) else None
-                                on_progress(
-                                    ProgressUpdate(
-                                        status=JobStatus.DOWNLOADING,
-                                        stage_label="Загрузка исходного потока...",
-                                        progress_percent=pct,
-                                        progress_known=True,
-                                        speed_bytes_per_sec=round(speed_bps, 1) if speed_bps else None,
-                                        eta_seconds=eta,
-                                    )
+                    with dest_path.open("wb") as f:
+                        async for chunk in resp.aiter_bytes(chunk_size=65536):
+                            total_written += len(chunk)
+                            if total_written > settings.max_file_size_bytes:
+                                raise MediaProcessingError(
+                                    "LIMIT_EXCEEDED",
+                                    f"Превышен лимит размера загружаемого файла ({settings.max_file_size_bytes // (1024 * 1024)} МБ).",
                                 )
-                            else:
-                                on_progress(
-                                    ProgressUpdate(
-                                        status=JobStatus.DOWNLOADING,
-                                        stage_label="Загрузка потока (размер источника неизвестен)...",
-                                        progress_percent=0.0,
-                                        progress_known=False,
-                                        speed_bytes_per_sec=round(speed_bps, 1) if speed_bps else None,
-                                        eta_seconds=None,
+                            f.write(chunk)
+
+                            now_ts = time.monotonic()
+                            if now_ts - last_emit_ts >= 0.2 or (expected_total > 0 and total_written >= expected_total):
+                                last_emit_ts = now_ts
+                                elapsed = max(0.001, now_ts - start_ts)
+                                speed_bps = total_written / elapsed if elapsed >= 0.02 else None
+                                if expected_total > 0:
+                                    pct = round(min(100.0, (total_written / expected_total) * 100.0), 1)
+                                    remaining = max(0, expected_total - total_written)
+                                    eta = int(round(remaining / speed_bps)) if (speed_bps and speed_bps > 0) else None
+                                    on_progress(
+                                        ProgressUpdate(
+                                            status=JobStatus.DOWNLOADING,
+                                            stage_label="Загрузка исходного потока...",
+                                            progress_percent=pct,
+                                            progress_known=True,
+                                            speed_bytes_per_sec=round(speed_bps, 1) if speed_bps else None,
+                                            eta_seconds=eta,
+                                        )
                                     )
-                                )
-                break
-        else:
-            raise MediaProcessingError("TOO_MANY_REDIRECTS", "Слишком много перенаправлений при скачивании.")
+                                else:
+                                    on_progress(
+                                        ProgressUpdate(
+                                            status=JobStatus.DOWNLOADING,
+                                            stage_label="Загрузка потока (размер источника неизвестен)...",
+                                            progress_percent=0.0,
+                                            progress_known=False,
+                                            speed_bytes_per_sec=round(speed_bps, 1) if speed_bps else None,
+                                            eta_seconds=None,
+                                        )
+                                    )
+                    break
+            else:
+                raise MediaProcessingError("TOO_MANY_REDIRECTS", "Слишком много перенаправлений при скачивании.")
+    except MediaSecurityError as exc:
+        raise MediaProcessingError(exc.code, exc.message) from exc
+    except httpx.HTTPError as exc:
+        sec_err = _extract_security_error(exc)
+        if sec_err is not None:
+            raise MediaProcessingError(sec_err.code, sec_err.message) from exc
+        raise MediaProcessingError(
+            "DOWNLOAD_FAILED",
+            "Сетевая ошибка при загрузке исходного медиафайла.",
+        ) from exc
 
     if total_written == 0:
         raise MediaProcessingError("EMPTY_FILE", "Источник вернул пустой файл.")
@@ -176,7 +204,7 @@ async def _run_ffmpeg(
     stage_label: str = "Обработка медиа через FFmpeg...",
     duration_seconds: Optional[float] = None,
 ) -> None:
-    """Execute FFmpeg with strict argument array (no shell interpolation) and real progress parsing."""
+    """Execute FFmpeg strictly on local files (-protocol_whitelist file,pipe), no shell interpolation."""
     cmd = [
         "ffmpeg",
         "-y",
@@ -186,9 +214,11 @@ async def _run_ffmpeg(
         "-nostats",
         "-progress",
         "pipe:1",
+        "-protocol_whitelist",
+        "file,pipe",
         *args,
     ]
-    proc = await asyncio.create_subprocess_exec(
+    proc = await spawn_isolated_subprocess(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -261,25 +291,20 @@ async def _run_ffmpeg(
         await asyncio.wait_for(_consume_stdout(), timeout=settings.subprocess_timeout_seconds)
         await asyncio.wait_for(proc.wait(), timeout=15.0)
         await stderr_task
+        release_isolated_pgid(proc)
     except asyncio.TimeoutError as exc:
-        if proc.returncode is None:
-            proc.kill()
-            await proc.wait()
+        await terminate_process_tree(proc, force=True)
         stderr_task.cancel()
         raise MediaProcessingError(
             "CONVERSION_TIMEOUT",
             "Превышено допустимое время обработки медиа в FFmpeg.",
         ) from exc
     except asyncio.CancelledError:
-        if proc.returncode is None:
-            proc.terminate()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except asyncio.TimeoutError:
-                proc.kill()
+        await terminate_process_tree(proc, grace_seconds=0.4, force=False)
         stderr_task.cancel()
         raise
     finally:
+        release_isolated_pgid(proc)
         register_process(None)
 
     if proc.returncode != 0:
@@ -297,6 +322,8 @@ async def _has_audio_stream(file_path: Path) -> bool:
         "ffprobe",
         "-v",
         "error",
+        "-protocol_whitelist",
+        "file,pipe",
         "-select_streams",
         "a",
         "-show_entries",
@@ -305,13 +332,34 @@ async def _has_audio_stream(file_path: Path) -> bool:
         "csv=p=0",
         str(file_path),
     ]
-    proc = await asyncio.create_subprocess_exec(
+    proc = await spawn_isolated_subprocess(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    stdout, _ = await proc.communicate()
+    try:
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+        release_isolated_pgid(proc)
+    except asyncio.TimeoutError:
+        await terminate_process_tree(proc, force=True)
+        return False
+    except asyncio.CancelledError:
+        await terminate_process_tree(proc, force=True)
+        raise
     return proc.returncode == 0 and bool(stdout.strip())
+
+
+def _dir_size_bytes(directory: Path) -> int:
+    total = 0
+    if not directory.exists():
+        return 0
+    for p in directory.rglob("*"):
+        if p.is_file():
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+    return total
 
 
 async def _run_ytdlp_download(
@@ -328,6 +376,7 @@ async def _run_ytdlp_download(
         "-m",
         "yt_dlp",
         "--ignore-config",
+        "--no-cache-dir",
         "--no-exec",
         "--socket-timeout",
         "20",
@@ -344,22 +393,47 @@ async def _run_ytdlp_download(
         "mp4",
         "-o",
         output_template,
-        "--",
-        url,
     ]
-    proc = await asyncio.create_subprocess_exec(
+    if settings.disable_ytdlp_generic_extractor:
+        cmd.extend(["--use-extractors", "default,-generic"])
+
+    proc_env: Optional[dict[str, str]] = None
+    if settings.enforce_ytdlp_egress_proxy:
+        proxy_url = await ytdlp_egress_proxy.start()
+        cmd.extend(["--proxy", proxy_url])
+        proc_env = ytdlp_egress_proxy.build_subprocess_env(proxy_url)
+
+    cmd.extend(["--", url])
+    proc = await spawn_isolated_subprocess(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        env=proc_env,
     )
     register_process(proc)
     stderr_chunks: list[bytes] = []
+    quota_exceeded = False
+    # Workspace ceiling covers multi-stream (video + audio) + merge while aborting runaway HLS/chunked streams
+    max_workspace_bytes = max(
+        settings.max_file_size_bytes * 2,
+        settings.max_file_size_bytes + 4 * 1024 * 1024,
+    )
 
     async def _read_stderr() -> None:
         if proc.stderr:
             stderr_chunks.append(await proc.stderr.read())
 
+    async def _watch_disk_quota() -> None:
+        nonlocal quota_exceeded
+        while proc.returncode is None:
+            if _dir_size_bytes(job_dir) > max_workspace_bytes:
+                quota_exceeded = True
+                await terminate_process_tree(proc, force=True)
+                return
+            await asyncio.sleep(0.25)
+
     stderr_task = asyncio.create_task(_read_stderr())
+    quota_task = asyncio.create_task(_watch_disk_quota())
 
     try:
         assert proc.stdout is not None
@@ -409,30 +483,37 @@ async def _run_ytdlp_download(
         await asyncio.wait_for(_consume_ytdlp_stdout(), timeout=settings.subprocess_timeout_seconds)
         await asyncio.wait_for(proc.wait(), timeout=15.0)
         await stderr_task
+        release_isolated_pgid(proc)
     except asyncio.TimeoutError as exc:
-        if proc.returncode is None:
-            proc.kill()
-            await proc.wait()
+        await terminate_process_tree(proc, force=True)
         stderr_task.cancel()
         raise MediaProcessingError(
             "DOWNLOAD_TIMEOUT",
             "Превышено время ожидания загрузки медиапотока.",
         ) from exc
     except asyncio.CancelledError:
-        if proc.returncode is None:
-            proc.terminate()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except asyncio.TimeoutError:
-                proc.kill()
+        await terminate_process_tree(proc, grace_seconds=0.4, force=False)
         stderr_task.cancel()
         raise
     finally:
+        quota_task.cancel()
+        release_isolated_pgid(proc)
         register_process(None)
+
+    if quota_exceeded:
+        raise MediaProcessingError(
+            "LIMIT_EXCEEDED",
+            f"Загружаемый поток превысил допустимый лимит дискового пространства ({settings.max_file_size_bytes // (1024 * 1024)} МБ).",
+        )
 
     if proc.returncode != 0:
         err_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
         err_low = err_text.lower()
+        if "ssrf blocked" in err_low or "tunnel connection failed: 403" in err_low:
+            raise MediaProcessingError(
+                "SSRF_BLOCKED",
+                "Загрузка потока заблокирована egress-фильтром безопасности (SSRF).",
+            )
         if "file is larger than max-filesize" in err_low:
             raise MediaProcessingError(
                 "LIMIT_EXCEEDED",
@@ -467,6 +548,11 @@ async def _run_ytdlp_download(
         raise MediaProcessingError(
             "DOWNLOAD_EMPTY",
             "Не удалось получить медиафайл после завершения загрузки.",
+        )
+    if candidates[0].stat().st_size > settings.max_file_size_bytes:
+        raise MediaProcessingError(
+            "LIMIT_EXCEEDED",
+            f"Итоговый загруженный поток превышает допустимый размер ({settings.max_file_size_bytes // (1024 * 1024)} МБ).",
         )
     return candidates[0]
 
@@ -510,6 +596,11 @@ async def process_media_job(
             with Image.open(raw_path) as img:
                 detected_fmt = (img.format or ext).lower()
                 img.verify()
+        except Image.DecompressionBombError as exc:
+            raise MediaProcessingError(
+                "LIMIT_EXCEEDED",
+                "Разрешение изображения превышает допустимый безопасный предел обработки.",
+            ) from exc
         except (UnidentifiedImageError, OSError) as exc:
             raise MediaProcessingError(
                 "INVALID_IMAGE",
@@ -565,6 +656,7 @@ async def process_media_job(
             )
 
         final_mp3 = job_dir / f"{safe_base}.mp3"
+        ffmpeg_fs_cap = str(settings.max_file_size_bytes + 65536)
         await _run_ffmpeg(
             [
                 "-i",
@@ -576,6 +668,8 @@ async def process_media_job(
                 f"{audio_bitrate_kbps}k",
                 "-ar",
                 "44100",
+                "-fs",
+                ffmpeg_fs_cap,
                 str(final_mp3),
             ],
             register_process=register_process,
@@ -587,6 +681,12 @@ async def process_media_job(
 
         if not final_mp3.exists() or final_mp3.stat().st_size == 0:
             raise MediaProcessingError("CONVERSION_FAILED", "Результирующий MP3-файл пуст.")
+        if final_mp3.stat().st_size > settings.max_file_size_bytes:
+            final_mp3.unlink(missing_ok=True)
+            raise MediaProcessingError(
+                "LIMIT_EXCEEDED",
+                f"Итоговый MP3-файл превышает допустимый размер ({settings.max_file_size_bytes // (1024 * 1024)} МБ).",
+            )
 
         if source_file.exists() and source_file != final_mp3:
             source_file.unlink(missing_ok=True)
@@ -604,6 +704,7 @@ async def process_media_job(
     # 3. MP4 VIDEO EXPORT
     res_suffix = f" ({selected_resolution.id})" if selected_resolution and selected_resolution.id != "source" else ""
     final_mp4 = job_dir / f"{safe_base}{res_suffix}.mp4"
+    ffmpeg_fs_cap = str(settings.max_file_size_bytes + 65536)
 
     needs_transcode = bool(selected_resolution and selected_resolution.requires_transcoding)
     if not needs_transcode and source_file.suffix.lower() == ".mp4":
@@ -616,6 +717,8 @@ async def process_media_job(
                     "copy",
                     "-movflags",
                     "+faststart",
+                    "-fs",
+                    ffmpeg_fs_cap,
                     str(final_mp4),
                 ],
                 register_process=register_process,
@@ -628,6 +731,16 @@ async def process_media_job(
             needs_transcode = True
 
     if needs_transcode or not final_mp4.exists():
+        if settings.disable_video_transcoding:
+            raise MediaProcessingError(
+                "TRANSCODING_DISABLED",
+                (
+                    "Полное перекодирование видео (H.264 / libx264) отключено в облачном "
+                    "тестовом режиме из-за лимита памяти (512 МБ RAM). Выберите готовый поток "
+                    "MP4 без перекодирования (remux/copy) или аудиоэкспорт MP3."
+                ),
+            )
+
         vf_args: list[str] = []
         if selected_resolution and selected_resolution.height:
             target_h = selected_resolution.height
@@ -652,6 +765,8 @@ async def process_media_job(
                 "192k",
                 "-movflags",
                 "+faststart",
+                "-fs",
+                ffmpeg_fs_cap,
                 str(final_mp4),
             ],
             register_process=register_process,
@@ -663,6 +778,12 @@ async def process_media_job(
 
     if not final_mp4.exists() or final_mp4.stat().st_size == 0:
         raise MediaProcessingError("CONVERSION_FAILED", "Не удалось сформировать выходной файл MP4.")
+    if final_mp4.stat().st_size > settings.max_file_size_bytes:
+        final_mp4.unlink(missing_ok=True)
+        raise MediaProcessingError(
+            "LIMIT_EXCEEDED",
+            f"Итоговый MP4-файл превышает допустимый размер ({settings.max_file_size_bytes // (1024 * 1024)} МБ).",
+        )
 
     if source_file.exists() and source_file != final_mp4:
         source_file.unlink(missing_ok=True)

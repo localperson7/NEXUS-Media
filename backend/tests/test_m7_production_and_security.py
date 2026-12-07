@@ -118,8 +118,261 @@ def test_ytdlp_extracted_internal_urls_blocked_by_ssrf():
         assert exc_info.value.code in {"SSRF_BLOCKED", "UNSUPPORTED_PROTOCOL"}
 
 
+def test_validate_extracted_media_urls_prunes_dead_cdn_shard_without_weakening_ssrf(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Dead alternate CDN shards (DNS failure) are pruned when valid public streams exist, while SSRF still fails closed."""
+    import socket
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if host == "dead-shard.cdn.example":
+            raise socket.gaierror(-2, "Name or service not known")
+        if host == "good-shard.cdn.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        if host == "internal-rebind.cdn.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 80))]
+        raise socket.gaierror(-2, "Name or service not known")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    # 1. Mixed dead alternate shard + reachable public shard -> dead shard pruned, good shard kept
+    info_mixed = {
+        "webpage_url": "https://good-shard.cdn.example/reel/123",
+        "formats": [
+            {"format_id": "dead-1", "url": "https://dead-shard.cdn.example/v.mp4"},
+            {"format_id": "good-1", "url": "https://good-shard.cdn.example/v.mp4"},
+        ],
+    }
+    validate_extracted_media_urls(info_mixed, allow_loopback=False)
+    assert [f["format_id"] for f in info_mixed["formats"]] == ["good-1"]
+
+    # 2. Mixed good shard + SSRF internal IP -> MUST fail closed with SSRF_BLOCKED
+    info_ssrf = {
+        "formats": [
+            {"format_id": "good-1", "url": "https://good-shard.cdn.example/v.mp4"},
+            {"format_id": "evil-1", "url": "http://internal-rebind.cdn.example/meta"},
+        ],
+    }
+    with pytest.raises(MediaSecurityError) as ssrf_exc:
+        validate_extracted_media_urls(info_ssrf, allow_loopback=False)
+    assert ssrf_exc.value.code == "SSRF_BLOCKED"
+
+    # 3. ALL formats dead DNS -> MUST still raise DNS_RESOLUTION_FAILED
+    info_all_dead = {
+        "formats": [
+            {"format_id": "dead-1", "url": "https://dead-shard.cdn.example/v1.mp4"},
+            {"format_id": "dead-2", "url": "https://dead-shard.cdn.example/v2.mp4"},
+        ],
+    }
+    with pytest.raises(MediaSecurityError) as dns_exc:
+        validate_extracted_media_urls(info_all_dead, allow_loopback=False)
+    assert dns_exc.value.code == "DNS_RESOLUTION_FAILED"
+
+
 def test_thumbnail_url_sanitization():
     assert sanitize_thumbnail_url("https://i.ytimg.com/vi/abc/hqdefault.jpg") == "https://i.ytimg.com/vi/abc/hqdefault.jpg"
     assert sanitize_thumbnail_url("javascript:alert(1)") is None
     assert sanitize_thumbnail_url("data:text/html,<script>alert(1)</script>") is None
     assert sanitize_thumbnail_url("file:///etc/passwd") is None
+
+
+@pytest.mark.asyncio
+async def test_authenticated_download_headers_dispositions_and_expiration(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+):
+    """Verify authenticated GET/HEAD download headers, attachment/inline dispositions, UTF-8 filenames, and 410 expiry."""
+    from app.jobs import JobRecord, job_manager
+    from app.models import ExportCategory, ExportFormat, JobStatus, MediaType
+
+    monkeypatch.setattr(settings, "access_token", "ios-test-token-77")
+
+    job_dir = tmp_path / "dl_job"
+    job_dir.mkdir()
+    sample_mp4 = job_dir / "output.mp4"
+    payload = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 1024
+    sample_mp4.write_bytes(payload)
+
+    record = JobRecord(
+        job_id="iosdltest001",
+        url="https://example.org/video.mp4",
+        title="Тестовое видео iOS (720p)",
+        source_id="direct",
+        source_name="Прямой видеофайл",
+        media_type=MediaType.VIDEO,
+        export_format=ExportFormat.MP4,
+        export_category=ExportCategory.VIDEO,
+        resolution_id="720p",
+        resolution_label="720p HD",
+        audio_bitrate_kbps=192,
+        requires_transcoding=False,
+        transcoding_note=None,
+        thumbnail_url=None,
+        status=JobStatus.COMPLETED,
+        progress_percent=100.0,
+        progress_known=True,
+        stage_label="Готово к скачиванию",
+        filename="Тестовое видео iOS (720p).mp4",
+        output_ext="mp4",
+        output_path=sample_mp4,
+        job_dir=job_dir,
+        file_size_bytes=len(payload),
+        file_available=True,
+        file_expired=False,
+    )
+    job_manager._jobs[record.job_id] = record
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as client:
+            # 1. Unauthenticated download must be rejected with 401
+            unauth = await client.get(f"/api/jobs/{record.job_id}/download")
+            assert unauth.status_code == 401
+
+            # 2. Authenticate via session cookie
+            login = await client.post("/api/auth/session", json={"token": "ios-test-token-77"})
+            assert login.status_code == 200
+
+            # 3. Default download (attachment) returns full headers & UTF-8 filename*
+            att = await client.get(f"/api/jobs/{record.job_id}/download")
+            assert att.status_code == 200
+            assert att.content == payload
+            assert att.headers["content-type"] == "video/mp4"
+            assert att.headers["content-length"] == str(len(payload))
+            assert att.headers["accept-ranges"] == "bytes"
+            assert att.headers["cache-control"] == "no-store, private"
+            assert att.headers["x-content-type-options"] == "nosniff"
+            cd_att = att.headers["content-disposition"]
+            assert cd_att.startswith('attachment; filename="iOS_720p.mp4"; filename*=UTF-8\'\'')
+            assert "%D0%A2%D0%B5%D1%81%D1%82%D0%BE%D0%B2%D0%BE%D0%B5" in cd_att
+
+            # 4. Inline disposition for iOS Safari native viewer
+            inl = await client.get(f"/api/jobs/{record.job_id}/download?disposition=inline")
+            assert inl.status_code == 200
+            assert inl.headers["content-type"] == "video/mp4"
+            assert inl.headers["content-length"] == str(len(payload))
+            assert inl.headers["content-disposition"].startswith("inline; filename=")
+
+            # 4b. Force download mode sends octet-stream + attachment for iOS Safari Download Manager
+            forced = await client.get(f"/api/jobs/{record.job_id}/download?force_download=1")
+            assert forced.status_code == 200
+            assert forced.content == payload
+            assert forced.headers["content-type"] == "application/octet-stream"
+            assert forced.headers["accept-ranges"] == "bytes"
+            assert forced.headers["x-content-type-options"] == "nosniff"
+            assert forced.headers["content-disposition"].startswith('attachment; filename="iOS_720p.mp4"')
+
+            # 4c. Inline disposition ignores force_download so video preview MIME stays intact
+            inl_forced = await client.get(
+                f"/api/jobs/{record.job_id}/download?disposition=inline&force_download=1"
+            )
+            assert inl_forced.status_code == 200
+            assert inl_forced.headers["content-type"] == "video/mp4"
+            assert inl_forced.headers["content-disposition"].startswith("inline; ")
+
+            # 4d. HTTP Range requests (206 Partial Content + 416 invalid range) for streaming
+            partial = await client.get(
+                f"/api/jobs/{record.job_id}/download?force_download=1",
+                headers={"Range": "bytes=0-15"},
+            )
+            assert partial.status_code == 206
+            assert partial.content == payload[:16]
+            assert partial.headers["content-range"] == f"bytes 0-15/{len(payload)}"
+            assert partial.headers["content-length"] == "16"
+
+            invalid_range = await client.get(
+                f"/api/jobs/{record.job_id}/download",
+                headers={"Range": "bytes=999999-"},
+            )
+            assert invalid_range.status_code == 416
+
+            # 5. HEAD request supported cleanly
+            head = await client.head(f"/api/jobs/{record.job_id}/download?disposition=inline")
+            assert head.status_code == 200
+            assert head.headers["content-length"] == str(len(payload))
+            assert head.headers["content-disposition"].startswith("inline; ")
+
+            # 6. Invalid disposition rejected by FastAPI validation (no header injection)
+            bad = await client.get(f"/api/jobs/{record.job_id}/download?disposition=evil%0d%0aX-Test:1")
+            assert bad.status_code == 422
+
+            # 6b. Missing job returns 404 JOB_NOT_FOUND
+            missing = await client.get("/api/jobs/nonexistent999/download")
+            assert missing.status_code == 404
+            assert missing.json()["detail"]["code"] == "JOB_NOT_FOUND"
+
+            # 7. Expired/removed file returns 410 FILE_EXPIRED
+            sample_mp4.unlink()
+            record.file_available = False
+            record.file_expired = True
+            expired = await client.get(f"/api/jobs/{record.job_id}/download")
+            assert expired.status_code == 410
+            assert expired.json()["detail"]["code"] == "FILE_EXPIRED"
+    finally:
+        job_manager._jobs.pop(record.job_id, None)
+
+
+@pytest.mark.asyncio
+async def test_large_sparse_file_range_streaming_without_full_buffering(monkeypatch, tmp_path):
+    """M7.6.1: Verify 100 MB sparse file streams via HEAD and 206 Range cleanly without full read."""
+    import os
+    from app.jobs import JobRecord, job_manager
+    from app.models import ExportCategory, ExportFormat, JobStatus, MediaType
+
+    monkeypatch.setattr(settings, "access_token", "")
+    job_dir = tmp_path / "largejob0001"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    sparse_mp4 = job_dir / "large_100mb.mp4"
+    target_size = 100 * 1024 * 1024  # 100 MiB sparse fixture (~0 real disk blocks)
+    with open(sparse_mp4, "wb") as f:
+        f.write(b"\x00\x00\x00\x18ftypmp42")
+        f.truncate(target_size)
+
+    record = JobRecord(
+        job_id="largejob0001",
+        url="https://example.com/large.mp4",
+        title="Large 100MB Sample",
+        source_id="direct",
+        source_name="Прямой видеофайл",
+        media_type=MediaType.VIDEO,
+        export_format=ExportFormat.MP4,
+        export_category=ExportCategory.VIDEO,
+        resolution_id="1080p",
+        resolution_label="1080p Full HD",
+        audio_bitrate_kbps=192,
+        requires_transcoding=False,
+        transcoding_note=None,
+        thumbnail_url=None,
+        status=JobStatus.COMPLETED,
+        progress_percent=100.0,
+        progress_known=True,
+        stage_label="Готово к скачиванию",
+        filename="Large 100MB Sample.mp4",
+        output_ext="mp4",
+        output_path=sparse_mp4,
+        job_dir=job_dir,
+        file_size_bytes=os.path.getsize(sparse_mp4),
+        file_available=True,
+        file_expired=False,
+    )
+    job_manager._jobs[record.job_id] = record
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as client:
+            head = await client.head(f"/api/jobs/{record.job_id}/download?force_download=1")
+            assert head.status_code == 200
+            assert head.headers["content-length"] == str(target_size)
+            assert head.headers["content-type"] == "application/octet-stream"
+            assert head.headers["accept-ranges"] == "bytes"
+
+            chunk = await client.get(
+                f"/api/jobs/{record.job_id}/download?force_download=1",
+                headers={"Range": "bytes=0-65535"},
+            )
+            assert chunk.status_code == 206
+            assert len(chunk.content) == 65536
+            assert chunk.content.startswith(b"\x00\x00\x00\x18ftypmp42")
+            assert chunk.headers["content-range"] == f"bytes 0-65535/{target_size}"
+    finally:
+        job_manager._jobs.pop(record.job_id, None)

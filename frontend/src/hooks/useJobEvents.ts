@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { fetchJobs, mergeJobUpdate } from '../api';
+import { buildApiUrl, fetchJobs, mergeJobUpdate } from '../api';
 import type { JobResponse, SSEConnectionState } from '../types';
 
 interface UseJobEventsOptions {
@@ -90,7 +90,7 @@ export function useJobEvents({
         lastEventIdRef.current > 0
           ? `?last_event_id=${lastEventIdRef.current}`
           : '';
-      const es = new EventSource(`/api/jobs/events${query}`);
+      const es = new EventSource(buildApiUrl(`/api/jobs/events${query}`));
       source = es;
 
       es.onopen = () => {

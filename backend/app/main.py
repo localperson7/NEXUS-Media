@@ -5,7 +5,7 @@ import re
 import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import AsyncGenerator, List, Optional
+from typing import AsyncGenerator, Callable, List, Literal, Optional
 from urllib.parse import quote
 
 import yt_dlp
@@ -17,13 +17,14 @@ from pydantic import BaseModel, Field
 from app.auth import (
     clear_session_cookie,
     enforce_access_control,
+    evaluate_request_authentication,
     is_auth_enabled,
-    is_request_authenticated,
     set_session_cookie,
     verify_access_token,
 )
 from app.config import ensure_private_dir, settings
-from app.jobs import job_manager
+from app.egress_proxy import ytdlp_egress_proxy
+from app.jobs import JobQueueFullError, StorageBudgetExceededError, job_manager
 from app.models import (
     CleanupResponse,
     CreateJobRequest,
@@ -37,7 +38,7 @@ from app.models import (
 )
 from app.providers.base import ProviderError
 from app.providers.registry import provider_registry
-from app.rate_limit import enforce_rate_limit
+from app.rate_limit import enforce_auth_rate_limit, enforce_rate_limit
 from app.security import (
     MediaSecurityError,
     sanitize_url_for_log,
@@ -58,16 +59,23 @@ class AuthLoginRequest(BaseModel):
     token: str = Field(..., min_length=1, max_length=256)
 
 
-async def _periodic_cleanup_loop() -> None:
+async def _periodic_cleanup_loop(interval_seconds: float = 300.0) -> None:
     while True:
-        await asyncio.sleep(300)
-        job_manager.cleanup_expired_jobs(force_all_finished=False)
+        await asyncio.sleep(interval_seconds)
+        try:
+            job_manager.cleanup_expired_jobs(force_all_finished=False)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Transient error during periodic cleanup loop; will retry on next cycle.")
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     ensure_private_dir(settings.storage_root)
     ensure_private_dir(settings.database_path.parent)
+    if settings.enforce_ytdlp_egress_proxy:
+        await ytdlp_egress_proxy.start()
     interrupted = job_manager.recover_from_database()
     if interrupted:
         logger.warning("Recovered %d interrupted job(s) from SQLite after restart.", interrupted)
@@ -76,26 +84,46 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         cleanup_task.cancel()
+        try:
+            await cleanup_task
+        except asyncio.CancelledError:
+            pass
+        await job_manager.shutdown_active_jobs()
+        if ytdlp_egress_proxy.is_running:
+            await ytdlp_egress_proxy.stop()
 
 
 app = FastAPI(
     title=settings.app_name,
     version=settings.app_version,
     lifespan=lifespan,
+    docs_url=None if settings.disable_api_docs else "/docs",
+    redoc_url=None if settings.disable_api_docs else "/redoc",
+    openapi_url=None if settings.disable_api_docs else "/openapi.json",
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
+_allowed_origins: list[str] = []
+if not settings.disable_dev_cors:
+    _allowed_origins.extend([
         "http://127.0.0.1:5173",
         "http://localhost:5173",
         "http://127.0.0.1:4173",
         "http://localhost:4173",
-    ],
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=["*"],
-)
+    ])
+if settings.cors_origins.strip():
+    for _origin in settings.cors_origins.split(","):
+        _cleaned = _origin.strip().rstrip("/")
+        if _cleaned and _cleaned not in _allowed_origins:
+            _allowed_origins.append(_cleaned)
+
+if _allowed_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_allowed_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["*"],
+    )
 
 
 @app.middleware("http")
@@ -131,13 +159,13 @@ async def provider_error_handler(_request, exc: ProviderError):
 async def get_auth_status(request: Request):
     return {
         "auth_required": is_auth_enabled(),
-        "authenticated": is_request_authenticated(request),
+        "authenticated": evaluate_request_authentication(request),
     }
 
 
 @app.post(
     "/api/auth/session",
-    dependencies=[Depends(enforce_rate_limit)],
+    dependencies=[Depends(enforce_auth_rate_limit)],
 )
 async def create_auth_session(
     body: AuthLoginRequest,
@@ -159,15 +187,19 @@ async def create_auth_session(
 
 
 @app.post("/api/auth/logout")
-async def logout_auth_session(response: Response):
+async def logout_auth_session(request: Request, response: Response):
+    evaluate_request_authentication(request)
     clear_session_cookie(response)
     return {"authenticated": not is_auth_enabled(), "auth_required": is_auth_enabled()}
 
 
-@app.get("/api/health")
+@app.api_route("/api/health", methods=["GET", "HEAD"])
 async def get_health(request: Request):
     auth_enabled = is_auth_enabled()
-    authenticated = is_request_authenticated(request)
+    authenticated = evaluate_request_authentication(
+        request,
+        allow_public_health_fastpath=True,
+    )
     if auth_enabled and not authenticated:
         return {
             "status": "ok",
@@ -178,11 +210,7 @@ async def get_health(request: Request):
 
     ffmpeg_path = shutil.which("ffmpeg")
     ffprobe_path = shutil.which("ffprobe")
-    storage_bytes = 0
-    if settings.storage_root.exists():
-        for p in settings.storage_root.rglob("*"):
-            if p.is_file():
-                storage_bytes += p.stat().st_size
+    storage_bytes = job_manager.get_storage_usage_bytes()
 
     jobs = job_manager.list_jobs()
     active_count = sum(
@@ -203,6 +231,12 @@ async def get_health(request: Request):
             "max_duration_minutes": settings.max_duration_seconds // 60,
             "max_concurrent_jobs": settings.max_concurrent_jobs,
             "job_ttl_minutes": settings.job_ttl_seconds // 60,
+            "transcoding_disabled": settings.disable_video_transcoding,
+            "max_total_storage_mb": (
+                settings.max_total_storage_bytes // (1024 * 1024)
+                if settings.max_total_storage_bytes > 0
+                else None
+            ),
         },
         "storage": {
             "used_bytes": storage_bytes,
@@ -303,15 +337,45 @@ async def _prepare_and_start_job(
         requires_transcoding = selected_resolution.requires_transcoding
         transcoding_note = selected_resolution.processing_note
 
-    record = job_manager.create_job(
-        inspect_info=inspect_info,
-        req=req,
-        selected_resolution=selected_resolution,
-        requires_transcoding=requires_transcoding,
-        transcoding_note=transcoding_note,
-        retry_of_job_id=retry_of_job_id,
-        attempt_number=attempt_number,
-    )
+        if settings.disable_video_transcoding and requires_transcoding:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "TRANSCODING_DISABLED",
+                    "message": (
+                        "Полное перекодирование видео (H.264) отключено в облачном тестовом "
+                        "режиме из-за лимита памяти (512 МБ RAM). Выберите готовый поток H.264 MP4 "
+                        "без перекодирования или аудиоэкспорт MP3."
+                    ),
+                },
+            )
+
+    try:
+        record = job_manager.reserve_and_create_job(
+            inspect_info=inspect_info,
+            req=req,
+            selected_resolution=selected_resolution,
+            requires_transcoding=requires_transcoding,
+            transcoding_note=transcoding_note,
+            retry_of_job_id=retry_of_job_id,
+            attempt_number=attempt_number,
+        )
+    except JobQueueFullError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "code": "QUEUE_FULL",
+                "message": str(exc),
+            },
+        ) from exc
+    except StorageBudgetExceededError as exc:
+        raise HTTPException(
+            status_code=507,
+            detail={
+                "code": "STORAGE_BUDGET_EXCEEDED",
+                "message": str(exc),
+            },
+        ) from exc
     return record.to_response()
 
 
@@ -476,11 +540,40 @@ def _ascii_fallback_filename(filename: str, ext: str) -> str:
     return f"{ascii_stem[:80]}.{clean_ext}"
 
 
-@app.get(
+class _TrackedFileResponse(FileResponse):
+    """
+    ASGI-level FileResponse wrapper guaranteeing exactly-once release callback execution
+    across 200, 206, 400 (MalformedRangeHeader), 416 (RangeNotSatisfiable), client
+    disconnects, task cancellations, and runtime exceptions.
+    """
+
+    def __init__(self, *args, on_complete: Callable[[], None], **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._on_complete = on_complete
+        self._released = False
+
+    def release_once(self) -> None:
+        if not self._released:
+            self._released = True
+            self._on_complete()
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.release_once()
+
+
+@app.api_route(
     "/api/jobs/{job_id}/download",
+    methods=["GET", "HEAD"],
     dependencies=[Depends(enforce_access_control)],
 )
-async def download_job_file(job_id: str):
+async def download_job_file(
+    job_id: str,
+    disposition: Literal["attachment", "inline"] = Query(default="attachment"),
+    force_download: bool = Query(default=False),
+):
     record = job_manager.get_job(job_id)
     if not record:
         raise HTTPException(
@@ -495,41 +588,85 @@ async def download_job_file(job_id: str):
                 "message": "Временный файл уже удалён с сервера. Вы можете повторно запустить экспорт из истории.",
             },
         )
-    if record.status != JobStatus.COMPLETED or not record.output_path or not record.output_path.exists():
-        raise HTTPException(
-            status_code=409,
-            detail={"code": "FILE_NOT_READY", "message": "Файл ещё не готов к скачиванию."},
-        )
 
-    filename = record.filename or record.output_path.name
-    ext = record.output_ext or record.output_path.suffix.lstrip(".").lower() or "bin"
-    media_type, _ = mimetypes.guess_type(filename)
-    if not media_type:
-        if ext == "mp4":
-            media_type = "video/mp4"
-        elif ext == "mp3":
-            media_type = "audio/mpeg"
-        elif ext in {"jpg", "jpeg"}:
-            media_type = "image/jpeg"
-        elif ext == "png":
-            media_type = "image/png"
-        elif ext == "webp":
-            media_type = "image/webp"
-        else:
+    released = False
+
+    def release_once() -> None:
+        nonlocal released
+        if not released:
+            released = True
+            job_manager.end_download(job_id)
+
+    job_manager.begin_download(job_id)
+    try:
+        if (
+            record.status != JobStatus.COMPLETED
+            or not record.output_path
+            or not record.output_path.is_file()
+        ):
+            release_once()
+            raise HTTPException(
+                status_code=410 if record.status == JobStatus.COMPLETED else 409,
+                detail=(
+                    {
+                        "code": "FILE_EXPIRED",
+                        "message": "Временный файл уже удалён с сервера. Вы можете повторно запустить экспорт из истории.",
+                    }
+                    if record.status == JobStatus.COMPLETED
+                    else {"code": "FILE_NOT_READY", "message": "Файл ещё не готов к скачиванию."}
+                ),
+            )
+
+        filename = record.filename or record.output_path.name
+        ext = record.output_ext or record.output_path.suffix.lstrip(".").lower() or "bin"
+        if disposition == "attachment" and force_download:
+            # Explicit octet-stream encourages iOS Safari Download Manager to stream large media
+            # straight to "Files -> Downloads" instead of hijacking playback in QuickTime.
             media_type = "application/octet-stream"
+        else:
+            media_type, _ = mimetypes.guess_type(filename)
+            if not media_type:
+                if ext == "mp4":
+                    media_type = "video/mp4"
+                elif ext == "mp3":
+                    media_type = "audio/mpeg"
+                elif ext in {"jpg", "jpeg"}:
+                    media_type = "image/jpeg"
+                elif ext == "png":
+                    media_type = "image/png"
+                elif ext == "webp":
+                    media_type = "image/webp"
+                else:
+                    media_type = "application/octet-stream"
 
-    ascii_fallback = _ascii_fallback_filename(filename, ext)
-    encoded_filename = quote(filename)
-    headers = {
-        "Content-Disposition": f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_filename}',
-        "Cache-Control": "no-store, private",
-        "X-Content-Type-Options": "nosniff",
-    }
-    return FileResponse(
-        path=record.output_path,
-        media_type=media_type,
-        headers=headers,
-    )
+        ascii_fallback = _ascii_fallback_filename(filename, ext)
+        encoded_filename = quote(filename)
+        headers = {
+            "Content-Disposition": f'{disposition}; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_filename}',
+            "Cache-Control": "no-store, private",
+            "X-Content-Type-Options": "nosniff",
+        }
+        return _TrackedFileResponse(
+            path=record.output_path,
+            media_type=media_type,
+            headers=headers,
+            on_complete=release_once,
+        )
+    except HTTPException:
+        release_once()
+        raise
+    except (FileNotFoundError, OSError) as exc:
+        release_once()
+        raise HTTPException(
+            status_code=410,
+            detail={
+                "code": "FILE_EXPIRED",
+                "message": "Временный файл уже удалён с сервера. Вы можете повторно запустить экспорт из истории.",
+            },
+        ) from exc
+    except Exception:
+        release_once()
+        raise
 
 
 # --- M7.1: Unified Production Frontend Serving & Client-Side Fallback Routing ---
@@ -590,4 +727,17 @@ async def serve_spa_root():
 
 @app.get("/{full_path:path}", include_in_schema=False)
 async def serve_spa_fallback(full_path: str):
+    if settings.disable_api_docs and full_path.strip("/").lower() in {
+        "docs",
+        "docs/oauth2-redirect",
+        "redoc",
+        "openapi.json",
+    }:
+        return JSONResponse(
+            status_code=404,
+            content={
+                "code": "DOCS_DISABLED",
+                "message": "Документация API отключена в текущей конфигурации сервера.",
+            },
+        )
     return _serve_frontend_asset(full_path)

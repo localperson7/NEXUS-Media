@@ -1,12 +1,23 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildApiUrl,
   formatBytes,
   formatDuration,
   formatEta,
   formatSpeed,
+  getApiBaseUrl,
   getJobDownloadUrl,
   mergeJobUpdate,
+  setApiBaseUrlOverride,
 } from '../api';
+import {
+  IOS_SHARE_MAX_BYTES,
+  buildSafeSafariClipboardTarget,
+  canUseIOSFileShare,
+  inferMediaMimeType,
+  isIOSDevice,
+  selectIOSDownloadStrategy,
+} from '../utils/platform';
 import type { JobResponse } from '../types';
 
 function makeJob(overrides: Partial<JobResponse>): JobResponse {
@@ -61,10 +72,141 @@ describe('NEXUS Media Frontend Utilities & M6 State Contracts', () => {
     expect(formatDuration(3665)).toBe('1:01:05');
   });
 
-  it('constructs safe download URLs for completed jobs', () => {
+  it('constructs safe download URLs for attachment, inline, and force_download modes', () => {
     expect(getJobDownloadUrl('abc123def456')).toBe(
       '/api/jobs/abc123def456/download'
     );
+    expect(getJobDownloadUrl('abc123def456', 'attachment')).toBe(
+      '/api/jobs/abc123def456/download'
+    );
+    expect(getJobDownloadUrl('abc123def456', 'inline')).toBe(
+      '/api/jobs/abc123def456/download?disposition=inline'
+    );
+    expect(getJobDownloadUrl('abc123def456', 'force_download')).toBe(
+      '/api/jobs/abc123def456/download?force_download=1'
+    );
+  });
+
+  it('selects optimal iOS download strategy across 5–500 MB for Safari vs Standalone PWA', () => {
+    const MB = 1024 * 1024;
+    // Mobile Safari always uses native streaming Download Manager for all sizes
+    for (const mb of [5, 25, 50, 100, 250, 500]) {
+      expect(
+        selectIOSDownloadStrategy({
+          fileSizeBytes: mb * MB,
+          isStandalone: false,
+          supportsWebShare: true,
+        })
+      ).toBe('safari_stream');
+    }
+
+    // Standalone PWA uses native Share Sheet for <= 25 MB, honest Safari handoff for > 25 MB
+    expect(
+      selectIOSDownloadStrategy({
+        fileSizeBytes: 5 * MB,
+        isStandalone: true,
+        supportsWebShare: true,
+      })
+    ).toBe('pwa_share_sheet');
+    expect(
+      selectIOSDownloadStrategy({
+        fileSizeBytes: 25 * MB,
+        isStandalone: true,
+        supportsWebShare: true,
+      })
+    ).toBe('pwa_share_sheet');
+    for (const mb of [31, 50, 100, 250, 500]) {
+      expect(
+        selectIOSDownloadStrategy({
+          fileSizeBytes: mb * MB,
+          isStandalone: true,
+          supportsWebShare: true,
+        })
+      ).toBe('pwa_safari_handoff');
+    }
+
+    // Standalone PWA without Web Share API falls back cleanly to Safari handoff
+    expect(
+      selectIOSDownloadStrategy({
+        fileSizeBytes: 5 * MB,
+        isStandalone: true,
+        supportsWebShare: false,
+      })
+    ).toBe('pwa_safari_handoff');
+  });
+
+  it('never embeds access tokens in copied Safari links when auth is enabled', () => {
+    const openTarget = buildSafeSafariClipboardTarget({
+      origin: 'https://nexus.tail.ts.net',
+      forceDownloadUrl: '/api/jobs/abc123/download?force_download=1',
+      authRequired: false,
+    });
+    expect(openTarget).toEqual({
+      url: 'https://nexus.tail.ts.net/api/jobs/abc123/download?force_download=1',
+      mode: 'direct_file',
+    });
+
+    const authTarget = buildSafeSafariClipboardTarget({
+      origin: 'https://nexus.tail.ts.net/',
+      forceDownloadUrl: '/api/jobs/abc123/download?force_download=1',
+      authRequired: true,
+    });
+    expect(authTarget).toEqual({
+      url: 'https://nexus.tail.ts.net/',
+      mode: 'app_home',
+    });
+    expect(authTarget.url).not.toContain('token');
+  });
+
+  it('detects iOS / iPadOS devices accurately without false positives on desktop or Android', () => {
+    expect(
+      isIOSDevice(
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15',
+        'iPhone',
+        5
+      )
+    ).toBe(true);
+    expect(
+      isIOSDevice(
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15',
+        'MacIntel',
+        5
+      )
+    ).toBe(true);
+    expect(
+      isIOSDevice(
+        'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/128.0',
+        'Linux armv8l',
+        5
+      )
+    ).toBe(false);
+    expect(
+      isIOSDevice(
+        'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0',
+        'Linux x86_64',
+        0
+      )
+    ).toBe(false);
+    expect(
+      isIOSDevice(
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36',
+        'MacIntel',
+        0
+      )
+    ).toBe(false);
+  });
+
+  it('enforces the 25 MB iOS in-memory share ceiling and maps media MIME types cleanly', () => {
+    expect(IOS_SHARE_MAX_BYTES).toBe(25 * 1024 * 1024);
+    expect(canUseIOSFileShare(IOS_SHARE_MAX_BYTES + 1)).toBe(false);
+    expect(canUseIOSFileShare(111 * 1024 * 1024)).toBe(false);
+
+    expect(inferMediaMimeType('mp4')).toBe('video/mp4');
+    expect(inferMediaMimeType('mp3')).toBe('audio/mpeg');
+    expect(inferMediaMimeType('jpg')).toBe('image/jpeg');
+    expect(inferMediaMimeType('png')).toBe('image/png');
+    expect(inferMediaMimeType('webp')).toBe('image/webp');
+    expect(inferMediaMimeType('bin', null)).toBe('application/octet-stream');
   });
 
   it('merges SSE job updates without creating duplicate entries and preserves recency sort', () => {
@@ -77,5 +219,40 @@ describe('NEXUS Media Frontend Utilities & M6 State Contracts', () => {
     list = mergeJobUpdate(list, { ...older, status: 'completed', progress_percent: 100, file_available: true });
     expect(list).toHaveLength(2);
     expect(list.find((j) => j.job_id === 'old')?.file_available).toBe(true);
+  });
+
+  it('builds API and download URLs cleanly with optional base URL override', () => {
+    const store: Record<string, string> = {};
+    const prevLS = (globalThis as { localStorage?: Storage }).localStorage;
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store[k] ?? null,
+        setItem: (k: string, v: string) => {
+          store[k] = v;
+        },
+        removeItem: (k: string) => {
+          delete store[k];
+        },
+      },
+    });
+    try {
+      setApiBaseUrlOverride('https://nexus-media-api.onrender.com/');
+      expect(getApiBaseUrl()).toBe('https://nexus-media-api.onrender.com');
+      expect(buildApiUrl('/api/health')).toBe(
+        'https://nexus-media-api.onrender.com/api/health'
+      );
+      expect(getJobDownloadUrl('job123')).toBe(
+        'https://nexus-media-api.onrender.com/api/jobs/job123/download'
+      );
+
+      setApiBaseUrlOverride('');
+      expect(buildApiUrl('/api/health')).toBe('/api/health');
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: prevLS,
+      });
+    }
   });
 });

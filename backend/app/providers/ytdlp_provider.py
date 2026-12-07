@@ -11,6 +11,12 @@ from urllib.parse import urlparse
 import httpx
 
 from app.config import settings
+from app.egress_proxy import ytdlp_egress_proxy
+from app.process_utils import (
+    release_isolated_pgid,
+    spawn_isolated_subprocess,
+    terminate_process_tree,
+)
 from app.models import (
     ExportCategory,
     ExportFormat,
@@ -21,10 +27,14 @@ from app.models import (
 )
 from app.providers.base import BaseMediaProvider, ProviderError
 from app.security import (
+    MediaSecurityError,
+    _extract_security_error,
+    create_ssrf_safe_async_client,
     sanitize_thumbnail_url,
     sanitize_url_for_log,
     validate_and_resolve_url,
     validate_extracted_media_urls,
+    verify_response_peer_ip,
 )
 
 logger = logging.getLogger("nexus_media.ytdlp")
@@ -49,21 +59,67 @@ def _translate_ytdlp_error(stderr_text: str, source_name: str) -> ProviderError:
     if any(
         token in low
         for token in (
-            "timed out",
+            "temporary failure in name resolution",
+            "name or service not known",
+            "failed to resolve",
+            "nodename nor servname",
+            "getaddrinfo failed",
+        )
+    ):
+        return ProviderError(
+            "SOURCE_DNS_ERROR",
+            f"Не удалось разрешить DNS-имя {source_name} на сервере. Проверьте подключение и DNS-настройки хоста.",
+            status_code=502,
+        )
+    if any(
+        token in low
+        for token in (
             "handshake",
+            "_ssl.c",
+            "sslerror",
+            "tls",
+        )
+    ):
+        if source_name.lower() == "tiktok":
+            return ProviderError(
+                "TIKTOK_NETWORK_BLOCKED",
+                (
+                    "Сервер NEXUS Media не смог завершить TLS-соединение с TikTok "
+                    "(таймаут рукопожатия). Домены TikTok ограничены на уровне сети или "
+                    "провайдера текущего сервера — это не ошибка ссылки и не сбой приложения. "
+                    "Для обработки публичных роликов TikTok требуется размещение сервера в сети "
+                    "без фильтрации TikTok."
+                ),
+                status_code=504,
+            )
+        return ProviderError(
+            "SOURCE_NETWORK_TIMEOUT",
+            f"Не удалось завершить защищённое TLS-соединение с {source_name} (таймаут рукопожатия). Доступ к {source_name} ограничен или заблокирован в сети сервера.",
+            status_code=504,
+        )
+    if any(
+        token in low
+        for token in (
+            "timed out",
             "transporterror",
             "connection reset",
             "connection refused",
             "remotedisconnected",
-            "sslerror",
-            "temporary failure in name resolution",
-            "name or service not known",
-            "failed to resolve",
         )
     ):
+        if source_name.lower() == "tiktok":
+            return ProviderError(
+                "TIKTOK_NETWORK_BLOCKED",
+                (
+                    "Превышено время ожидания сетевого ответа от TikTok. "
+                    "Текущая сеть сервера ограничивает доступ к доменам TikTok — "
+                    "для работы с публичными роликами TikTok требуется сервер в сети без фильтрации."
+                ),
+                status_code=504,
+            )
         return ProviderError(
             "SOURCE_NETWORK_TIMEOUT",
-            f"Не удалось установить соединение с {source_name} (таймаут TLS/сети). Возможно, ресурс ограничен в вашей сети или временно недоступен.",
+            f"Превышено время ожидания сетевого ответа от {source_name}. Повторите попытку позже или проверьте сетевую доступность платформы с сервера.",
             status_code=504,
         )
     if "http error 429" in low or "too many requests" in low or "rate limit" in low or "rate-limit" in low:
@@ -76,6 +132,19 @@ def _translate_ytdlp_error(stderr_text: str, source_name: str) -> ProviderError:
         return ProviderError(
             "DRM_PROTECTED",
             f"Контент на {source_name} защищён DRM. NEXUS Media не обходит технические средства защиты авторских прав.",
+            status_code=403,
+        )
+    if any(
+        token in low
+        for token in (
+            "your ip address is blocked",
+            "captcha",
+            "verify you are human",
+        )
+    ):
+        return ProviderError(
+            "SOURCE_RESTRICTED",
+            f"Платформа {source_name} ограничила автоматический доступ с IP-адреса сервера (антибот/капча). NEXUS Media не обходит ограничения доступа.",
             status_code=403,
         )
     if any(
@@ -95,6 +164,12 @@ def _translate_ytdlp_error(stderr_text: str, source_name: str) -> ProviderError:
         return ProviderError(
             "PRIVATE_OR_AUTH_REQUIRED",
             f"Медиафайл на {source_name} закрыт настройками приватности или требует авторизации. Доступны только открытые публичные ссылки.",
+            status_code=403,
+        )
+    if "ssrf blocked" in low or "tunnel connection failed: 403" in low:
+        return ProviderError(
+            "SSRF_BLOCKED",
+            "Запрос подпроцесса экстрактора к запрещённому сетевому адресу заблокирован egress-фильтром (защита от SSRF).",
             status_code=403,
         )
     if "http error 403" in low or "403: forbidden" in low:
@@ -218,11 +293,28 @@ def extract_actual_resolutions(info: dict) -> List[ResolutionOption]:
             requires_muxing = True
             note = f"Сборка потоков и конвертация кодека ({vcodec.split('.')[0].upper()} → H.264 MP4) через FFmpeg"
 
-        # Precise yt-dlp format selector capped strictly at this exact height
-        selector = (
-            f"bestvideo[height={height}][vcodec^=avc1]+bestaudio[ext=m4a]/"
-            f"bestvideo[height={height}]+bestaudio/best[height={height}]"
-        )
+        # Prefer the verified reachable format_id first (avoids dead alternate CDN shards),
+        # falling back strictly to height-capped selectors.
+        raw_fmt_id = str(fmt.get("format_id") or "").strip()
+        safe_fmt_id = raw_fmt_id if re.fullmatch(r"[A-Za-z0-9._-]+", raw_fmt_id) else ""
+        if safe_fmt_id:
+            if has_audio:
+                selector = (
+                    f"{safe_fmt_id}/best[height={height}]/"
+                    f"bestvideo[height={height}]+bestaudio"
+                )
+            else:
+                selector = (
+                    f"{safe_fmt_id}+bestaudio[ext=m4a]/"
+                    f"{safe_fmt_id}+bestaudio/"
+                    f"bestvideo[height={height}][vcodec^=avc1]+bestaudio[ext=m4a]/"
+                    f"bestvideo[height={height}]+bestaudio/best[height={height}]"
+                )
+        else:
+            selector = (
+                f"bestvideo[height={height}][vcodec^=avc1]+bestaudio[ext=m4a]/"
+                f"bestvideo[height={height}]+bestaudio/best[height={height}]"
+            )
 
         resolutions.append(
             ResolutionOption(
@@ -274,26 +366,49 @@ class YtDlpBaseProvider(BaseMediaProvider):
             "-m",
             "yt_dlp",
             "--ignore-config",
+            "--no-cache-dir",
             "--no-exec",
             "--dump-single-json",
             "--no-playlist",
             "--no-warnings",
             "--socket-timeout",
             "15",
-            "--",
-            url,
         ]
+        if settings.disable_ytdlp_generic_extractor:
+            cmd.extend(["--use-extractors", "default,-generic"])
+
+        proc_env: Optional[dict[str, str]] = None
+        if settings.enforce_ytdlp_egress_proxy:
+            proxy_url = await ytdlp_egress_proxy.start()
+            cmd.extend(["--proxy", proxy_url])
+            proc_env = ytdlp_egress_proxy.build_subprocess_env(proxy_url)
+
+        cmd.extend(["--", url])
+        proc: Optional[asyncio.subprocess.Process] = None
         try:
-            proc = await asyncio.create_subprocess_exec(
+            proc = await spawn_isolated_subprocess(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=proc_env,
             )
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=25.0)
+            release_isolated_pgid(proc)
+        except asyncio.CancelledError:
+            await terminate_process_tree(proc, force=True)
+            raise
         except asyncio.TimeoutError as exc:
-            if proc.returncode is None:
-                proc.kill()
-                await proc.wait()
+            await terminate_process_tree(proc, force=True)
+            if self.provider_id == "tiktok":
+                raise ProviderError(
+                    "TIKTOK_NETWORK_BLOCKED",
+                    (
+                        "Превышено время ожидания ответа от TikTok (TLS/сетевой таймаут). "
+                        "Домены TikTok фильтруются в текущей сети сервера — для работы с публичными "
+                        "роликами требуется размещение сервера в сети без ограничений TikTok."
+                    ),
+                    status_code=504,
+                ) from exc
             raise ProviderError(
                 "SOURCE_NETWORK_TIMEOUT",
                 f"Превышено время ожидания ответа от {self.display_name}. Возможно, платформа ограничена в вашей сети или перегружена.",
@@ -469,10 +584,14 @@ class YouTubeProvider(YtDlpBaseProvider):
 class TikTokProvider(YtDlpBaseProvider):
     provider_id = "tiktok"
     display_name = "TikTok"
-    domains = ["tiktok.com", "www.tiktok.com", "vm.tiktok.com", "vt.tiktok.com"]
+    domains = ["tiktok.com", "www.tiktok.com", "m.tiktok.com", "vm.tiktok.com", "vt.tiktok.com"]
     supported_types = [MediaType.VIDEO, MediaType.AUDIO]
     status_label = "limited"
-    notes = "Публичные ролики TikTok без обхода авторизации (доступность зависит от ограничений сети и TLS на стороне провайдера)."
+    notes = (
+        "Публичные ролики TikTok (без обхода авторизации и DRM). "
+        "На сетях с провайдерской фильтрацией TLS/SNI доменов TikTok недоступен "
+        "(требуется сервер в сети без сетевых ограничений)."
+    )
 
     def matches(self, url: str, content_type: Optional[str] = None) -> bool:
         host = (urlparse(url).hostname or "").lower()
@@ -513,12 +632,12 @@ class PinterestProvider(YtDlpBaseProvider):
         }
         max_html_bytes = 2_500_000
         try:
-            async with httpx.AsyncClient(
-                follow_redirects=False,
+            async with create_ssrf_safe_async_client(
                 timeout=httpx.Timeout(12.0, connect=5.0),
                 headers=headers,
             ) as client:
                 async with client.stream("GET", validated_page_url) as resp:
+                    verify_response_peer_ip(resp)
                     if resp.status_code != 200:
                         return None
                     ct = (resp.headers.get("content-type") or "").lower()
@@ -532,7 +651,12 @@ class PinterestProvider(YtDlpBaseProvider):
                         if total >= max_html_bytes:
                             break
                     html_chunk = b"".join(chunks)[:max_html_bytes].decode("utf-8", errors="replace")
-        except httpx.HTTPError:
+        except MediaSecurityError:
+            raise
+        except httpx.HTTPError as exc:
+            sec_err = _extract_security_error(exc)
+            if sec_err is not None:
+                raise sec_err from exc
             return None
 
         og: Dict[str, str] = {}

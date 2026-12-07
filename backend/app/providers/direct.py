@@ -1,8 +1,10 @@
 import asyncio
 import json
+import re
+import tempfile
 from pathlib import Path
 from typing import Optional
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
 
@@ -16,6 +18,20 @@ from app.models import (
     ResolutionOption,
 )
 from app.providers.base import BaseMediaProvider, ProviderError
+from app.process_utils import (
+    release_isolated_pgid,
+    spawn_isolated_subprocess,
+    terminate_process_tree,
+)
+from app.security import (
+    MediaSecurityError,
+    _extract_security_error,
+    create_ssrf_safe_async_client,
+    validate_and_resolve_url,
+    verify_response_peer_ip,
+)
+
+PROBE_PREFIX_MAX_BYTES = 2 * 1024 * 1024  # 2 MiB bounded local prefix for safe offline ffprobe
 
 VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov", ".m4v", ".mkv", ".ogv"}
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac", ".opus"}
@@ -73,32 +89,122 @@ class DirectMediaProvider(BaseMediaProvider):
         media_type, _ = self._detect_media_type(url, content_type)
         return media_type is not None
 
-    async def _probe_stream(self, url: str) -> dict:
-        """Run ffprobe safely without shell interpolation and with strict HTTP/HTTPS protocol whitelist."""
+    async def _download_safe_probe_prefix(self, url: str, dest_path: Path) -> bool:
+        """
+        Safely fetch a bounded prefix (<= 2 MiB) using the IP-pinning SSRF-safe httpx client
+        with manual redirect validation and fail-closed peer-IP verification.
+        Raises MediaSecurityError on any SSRF/redirect violation.
+        """
+        max_bytes = min(PROBE_PREFIX_MAX_BYTES, settings.max_file_size_bytes)
+        current_url = validate_and_resolve_url(url)
+        headers = {
+            "User-Agent": "NEXUS-Media/0.2 (+https://github.com/nexus-media; media-inspector)",
+            "Range": f"bytes=0-{max_bytes - 1}",
+        }
+        try:
+            async with create_ssrf_safe_async_client(
+                timeout=httpx.Timeout(10.0, connect=4.0),
+                headers=headers,
+            ) as client:
+                for _ in range(6):
+                    async with client.stream("GET", current_url) as resp:
+                        verify_response_peer_ip(resp)
+                        if resp.status_code in {301, 302, 303, 307, 308} and resp.headers.get("location"):
+                            next_target = urljoin(current_url, resp.headers["location"])
+                            current_url = validate_and_resolve_url(next_target)
+                            continue
+                        if resp.status_code not in {200, 206}:
+                            return False
+                        ct = (resp.headers.get("content-type") or "").lower()
+                        # Reject playlist manifests disguised behind media extensions
+                        if any(tok in ct for tok in ("mpegurl", "m3u8", "dash+xml", "text/html")):
+                            return False
+                        written = 0
+                        with dest_path.open("wb") as fh:
+                            async for chunk in resp.aiter_bytes(chunk_size=32768):
+                                remaining = max_bytes - written
+                                if remaining <= 0:
+                                    break
+                                piece = chunk[:remaining]
+                                fh.write(piece)
+                                written += len(piece)
+                                if written >= max_bytes:
+                                    break
+                        return written > 0
+        except MediaSecurityError:
+            raise
+        except httpx.HTTPError as exc:
+            sec_err = _extract_security_error(exc)
+            if sec_err is not None:
+                raise sec_err from exc
+            return False
+        return False
+
+    async def _probe_local_file(self, file_path: Path) -> dict:
+        """Run ffprobe strictly offline (-protocol_whitelist file,pipe) with guaranteed timeout kill."""
         cmd = [
             "ffprobe",
             "-v",
             "error",
             "-protocol_whitelist",
-            "http,https,tcp,tls",
+            "file,pipe",
             "-show_entries",
             "format=duration,size:stream=codec_type,codec_name,width,height,r_frame_rate",
             "-of",
             "json",
-            url,
+            str(file_path),
         ]
+        proc: Optional[asyncio.subprocess.Process] = None
         try:
-            proc = await asyncio.create_subprocess_exec(
+            proc = await spawn_isolated_subprocess(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=12.0)
+            release_isolated_pgid(proc)
             if proc.returncode == 0 and stdout:
                 return json.loads(stdout.decode("utf-8", errors="replace"))
+        except asyncio.CancelledError:
+            await terminate_process_tree(proc, force=True)
+            raise
+        except asyncio.TimeoutError:
+            await terminate_process_tree(proc, force=True)
         except Exception:
-            pass
+            await terminate_process_tree(proc, force=True)
         return {}
+
+    async def _probe_stream(self, url: str) -> dict:
+        """
+        Safely probe stream metadata WITHOUT giving ffprobe network access:
+        downloads a bounded prefix via the IP-pinning SSRF-safe httpx client into an isolated
+        temp file and runs ffprobe strictly offline (-protocol_whitelist file,pipe).
+        """
+        parsed = urlparse(url)
+        raw_suffix = Path(unquote(parsed.path)).suffix.lower()
+        safe_suffix = raw_suffix if re.fullmatch(r"\.[a-z0-9]{1,8}", raw_suffix) else ".bin"
+
+        settings.storage_root.mkdir(parents=True, exist_ok=True)
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                prefix="probe_",
+                suffix=safe_suffix,
+                dir=str(settings.storage_root),
+                delete=False,
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+
+            downloaded = await self._download_safe_probe_prefix(url, tmp_path)
+            if not downloaded:
+                return {}
+            return await self._probe_local_file(tmp_path)
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     async def inspect(
         self,
