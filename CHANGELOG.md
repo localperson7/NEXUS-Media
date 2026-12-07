@@ -4,6 +4,21 @@ All notable changes to **NEXUS Media** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses pre-release semantic versioning during beta development.
 
+## [0.1.1-beta] — 2026-12-07
+
+### Added
+- **Android 10+ Application (Capacitor)**:
+  - Native Android wrapper (`io.github.localperson7.nexusmedia`, `minSdkVersion 29`, `targetSdkVersion 37`) with NEXUS Media branding and adaptive launcher icons.
+  - Native `NexusDownloader` plugin using Android `DownloadManager` to save exported MP4, MP3, and original image files directly to the device's public `Download` directory (accessible in Android File Manager) without requiring storage permissions.
+  - Android hardware back-button navigation, `StatusBar` theme synchronization, and keyboard-aware mobile bottom navigation.
+  - Pre-configured public HTTPS backend (`VITE_API_BASE_URL`) with optional custom server override in Settings.
+- **Public-Beta Cloud Backend Deployment**:
+  - Added `render.yaml`, `deploy/public-beta/Dockerfile`, and `deploy/public-beta/entrypoint.sh` for `$0/month` Render Free Docker hosting (`25 MB` max file, `10 min` max duration, `1` concurrent job, `15 min` TTL, proxy-aware rate limiting, SSRF guard, and explicit Capacitor CORS support via `NEXUS_MEDIA_CORS_ORIGINS`).
+
+### Changed
+- Improved mobile responsiveness on narrow screens (`<= 400px`), cold-start server messaging, and download feedback.
+- Clearly labeled TikTok support as experimental/limited in the UI and provider list.
+
 ## [0.1.0-beta] — 2026-11-22
 
 ### Added

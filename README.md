@@ -1,6 +1,6 @@
-# NEXUS Media (`v0.1.0-beta`)
+# NEXUS Media (`v0.1.1-beta`)
 
-A self-hosted web application and Progressive Web App (PWA) for inspecting, converting, and exporting media that you own or have explicit permission to save.
+A web application, Progressive Web App (PWA), and **Android 10+ APK** for inspecting, converting, and exporting media that you own or have explicit permission to save.
 
 Built with **FastAPI**, **React**, **TypeScript**, **SQLite**, **yt-dlp**, and **FFmpeg**, NEXUS Media provides a quiet, studio-grade interface in Russian for desktop browsers and mobile devices (iPhone Safari PWA & Android PWA).
 
@@ -152,14 +152,32 @@ cd ../backend
 
 ---
 
-## Honest Limitations (`v0.1.0-beta`)
+## Android APK (`v0.1.1-beta`)
 
-- **Real iPhone Safari PWA Acceptance Pending**: Mobile layouts (`390×844`), anti-zoom `16px` inputs, Service Worker registration, `Content-Disposition` headers, and offline→online SSE recovery have been verified in automated Chromium mobile emulation, while physical iPhone Safari PWA download acceptance remains pending owner device testing.
-- **TikTok Currently Unverified**: The TikTok provider is implemented for public unauthenticated clips, but end-to-end extraction could not be verified from the development host because upstream TLS handshakes to TikTok time out at the ISP/network level (`504 SOURCE_NETWORK_TIMEOUT`).
+Download `NEXUS-Media-v0.1.1-beta.apk` from [GitHub Releases](https://github.com/localperson7/NEXUS-Media/releases/tag/v0.1.1-beta):
+
+- **Minimum OS**: Android 10 (API 29) and newer
+- **Package ID**: `io.github.localperson7.nexusmedia`
+- **SHA-256**: `517fe2ad612651620f123ad930875e864a2fd351e1491431e47bbfe19d2b3995`
+- **Default Backend**: Pre-configured to use the public HTTPS Render Free beta backend (`https://nexus-media-api-oi1f.onrender.com`) — no technical setup required.
+- **Permissions**: Only `INTERNET` and `ACCESS_NETWORK_STATE`. Downloads save directly to your device's `Download` folder via Android `DownloadManager`.
+
+### Android Installation Steps
+1. Download `NEXUS-Media-v0.1.1-beta.apk` on your Android 10+ device.
+2. Open the downloaded `.apk` file and allow installation from your browser/file manager if prompted ("Install unknown apps").
+3. Launch **NEXUS Media** and paste a supported public media URL.
+   *(Note: If the free cloud backend has been idle for 15+ minutes, the first request may take 30–60 seconds while the server wakes up.)*
+
+---
+
+## Honest Limitations (`v0.1.1-beta`)
+
+- **Public Cloud Beta Constraints**: The default Render Free backend enforces a `25 MB` max file size, `10 min` max duration, `1` concurrent job, `15 min` temporary file TTL, remux-only MP4 (no `libx264` re-encoding), and spins down after 15 minutes of inactivity (`30–60 s` cold start).
+- **TikTok Experimental / Unavailable**: TikTok support is marked experimental and is outside the scope of this release.
+- **YouTube on Datacenter IPs**: Public YouTube inspection on the shared Render datacenter IP may return `403 PRIVATE_OR_AUTH_REQUIRED` due to YouTube's datacenter bot-check / sign-in gate (NEXUS Media intentionally does not bypass auth or anti-bot gates). Self-hosting locally or on a residential network avoids this.
 - **Instagram Depends on Public Availability**: Instagram frequently enforces login walls and IP-based limits; NEXUS Media intentionally does not bypass authentication or use session cookies.
-- **Self-Hosted Backend Required**: The PWA frontend cannot execute `yt-dlp` or `FFmpeg` in the browser — self-hosting requires running your own local or private FastAPI backend server (e.g., over private Tailscale Serve).
+- **Physical Android Device Verification Pending**: The `v0.1.1-beta` APK was compiled, signed (`apksigner verify` v2), and tested via Gradle unit tests, Vitest, Pytest, and live Render API end-to-end checks; physical Android 10+ device runtime testing was not performed on this host.
 - **Primary UI Language**: The user interface is currently in Russian; internal code, APIs, and contributor documentation are in English.
-- **No Native Desktop Wrapper Yet**: Tauri desktop packaging is intentionally deferred to a future milestone.
 
 ---
 
